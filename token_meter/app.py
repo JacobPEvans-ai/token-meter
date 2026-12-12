@@ -177,6 +177,7 @@ from token_meter.app_helpers.common import (
     OPENCODE_UPSTREAM_MODEL_PROVIDERS,
     OTHER_LOCAL_SESSIONS_PROJECT,
     PLUGIN_ID_RE,
+    QUOTA_CLI_TIMEOUT_S,
     QUOTA_HTTP_TIMEOUT_S,
     QUOTA_PROCESS_TIMEOUT_S,
     QUOTA_REFRESH_S,
@@ -10564,6 +10565,30 @@ def provider_quota_snapshots(now=None, loaders=None, start_refresh=True):
     return out
 
 
+def quota_cli(argv, now=None, loaders=None, timeout=QUOTA_CLI_TIMEOUT_S):
+    """Print provider quota rows as JSON after one bounded synchronous refresh."""
+    if list(argv) != ["--json"]:
+        print("usage: meter.py quota --json", file=sys.stderr)
+        return 2
+    now = float(now if now is not None else time.time())
+    loaders = loaders if loaders is not None else quota_registry().public_loaders()
+    workers = [
+        threading.Thread(
+            target=refresh_provider_quota, args=(provider, loader, now),
+            name=f"token-meter-quota-cli-{provider}", daemon=True,
+        )
+        for provider, loader in loaders.items()
+    ]
+    for worker in workers:
+        worker.start()
+    deadline = time.monotonic() + timeout
+    for worker in workers:
+        worker.join(max(0.0, deadline - time.monotonic()))
+    rows = provider_quota_snapshots(now=now, loaders=loaders, start_refresh=False)
+    print(json.dumps({"provider_quotas": rows}, separators=(",", ":")))
+    return 0
+
+
 def reset_provider_quota_cache():
     with _quota_lock:
         _quota_cache.clear()
@@ -11848,8 +11873,11 @@ _local_read_service = _new_local_api_service()
 _local_read_api.settings = lambda: _local_read_service.public_settings(refresh=False)
 
 
-def main():
-    """Run the local HTTP application and its background services."""
+def main(argv=None):
+    """Run the local HTTP application, or the `quota --json` command."""
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv[:1] == ["quota"]:
+        sys.exit(quota_cli(argv[1:]))
     global _matched_pace_persist, _parallel_index_enabled, _notification_persist
     _local_read_service.refresh()
     _matched_pace_persist = True

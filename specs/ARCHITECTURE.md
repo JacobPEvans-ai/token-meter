@@ -800,6 +800,12 @@ counts are null when a dashboard snapshot answered.
   completes they return `available: false` with reason
   `history_scan_incomplete` and the coverage as `history`, never partial totals.
 
+`meter.py quota --json` serves scripts and agent hooks that need provider quota
+without the server. It refreshes each quota adapter once in parallel, waits at
+most `QUOTA_CLI_TIMEOUT_S`, and prints `{"provider_quotas": [...]}` from
+`provider_quota_snapshots()`. A provider that misses the deadline appears as a
+`loading` row with no windows.
+
 ## Privacy and Security Invariants
 
 No public HTTP, native, MCP, or telemetry projection may contain:
