@@ -18,6 +18,8 @@ import time
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
+from token_meter.domain.hourly import counter_snapshot, record_hour
+from token_meter.domain.usage import latest_model
 
 from token_meter.contracts import (
     DeletionDisposition,
@@ -37,7 +39,11 @@ from token_meter.contracts import (
     TurnSummary,
     UsageEvidence,
 )
+from token_meter.domain.cache_window import CacheRequestTracker
 from token_meter.domain.timing import merge_execution_intervals as _merge_execution_intervals
+from token_meter.domain.usage import format_usd
+from token_meter.domain.work_evidence import tool_action as _work_tool_action
+from token_meter.models.catalog import CURSOR_EFFORT_SUFFIX_RE
 
 
 CHARS_PER_TOKEN = 4
@@ -55,6 +61,13 @@ CURSOR_TOOL_IDENTITIES = {
     "web_fetch": ("Web fetch", "web"),
     "delete_file": ("Delete", "files"),
     "await": ("Await", "orchestration"),
+    "task_v2": ("Subagent", "orchestration"),
+    "update_current_step": ("Update step", "planning"),
+    "ask_question": ("Ask question", "interaction"),
+    "switch_mode": ("Switch mode", "interaction"),
+    "set_active_branch": ("Set branch", "workspace"),
+    "search_conversations": ("Search chats", "search"),
+    "get_mcp_tools": ("MCP tool lookup", "tool_search"),
 }
 CURSOR_TOOL_ALIASES = {
     "read": "read_file_v2", "readfile": "read_file_v2", "read_file": "read_file_v2",
@@ -63,7 +76,22 @@ CURSOR_TOOL_ALIASES = {
     "edit": "edit_file_v2", "applypatch": "apply_patch",
     "todowrite": "todo_write", "websearch": "web_search", "webfetch": "web_fetch",
     "delete": "delete_file", "deletefile": "delete_file",
+    "task": "task_v2",
 }
+CURSOR_MCP_TOOL_RE = re.compile(r"^mcp-([A-Za-z0-9_.-]+)-([A-Za-z0-9_.]+)$")
+
+
+def cursor_tool_identity(name):
+    """Return a content-free display identity for one Cursor tool name."""
+    raw = str(name or "?")
+    mcp = CURSOR_MCP_TOOL_RE.fullmatch(raw)
+    if mcp:
+        return {"name": raw, "display": mcp.group(2), "namespace": mcp.group(1),
+                "kind": "mcp", "mcp_server": mcp.group(1)}
+    alias = re.sub(r"[^a-z0-9_]", "", raw.lower())
+    canonical = CURSOR_TOOL_ALIASES.get(alias, raw)
+    display, namespace = CURSOR_TOOL_IDENTITIES.get(canonical, (canonical, "cursor"))
+    return {"name": canonical, "display": display, "namespace": namespace, "kind": "tool"}
 CURSOR_TRACE_SPANS = frozenset((
     "client.ttft",
     "agent.request.attempt",
@@ -71,6 +99,53 @@ CURSOR_TRACE_SPANS = frozenset((
     "ComposerChatService.submitChatMaybeAbortCurrent",
 ))
 CURSOR_TRACE_FIELD_RE = re.compile(r'(\w+)=("[^"]*"|\S+)')
+CURSOR_AGENT_ROLE_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,63}")
+
+
+def _agent_role(value):
+    """Keep short configured subagent type names, never arbitrary prose."""
+    return value if isinstance(value, str) and CURSOR_AGENT_ROLE_RE.fullmatch(value) else ""
+
+
+def cursor_agent_id(composer_id):
+    """Return a stable public agent ID without exposing the Composer ID."""
+    composer_id = str(composer_id or "")
+    if not composer_id:
+        return ""
+    digest = hashlib.sha256(
+        b"token-meter:cursor-agent:v1\0" + composer_id.encode("utf-8", "replace")
+    ).hexdigest()
+    return "cursor-agent-" + digest
+
+
+def _subagent_info(header):
+    info = header.get("subagentInfo") if isinstance(header, dict) else None
+    return info if isinstance(info, dict) else {}
+
+
+CURSOR_MODEL_ID_RE = re.compile(r"[a-z0-9][a-z0-9.\-]{0,63}")
+
+
+def cursor_spawn_model(header, load_snapshot):
+    """Return the model id the parent's spawn call requested for this subagent, if recorded."""
+    info = _subagent_info(header)
+    parent_id, tool_call_id = info.get("parentComposerId"), info.get("toolCallId")
+    if not parent_id or not tool_call_id:
+        return ""
+    for bubble in load_snapshot(str(parent_id)).get("bubbles") or []:
+        tool = bubble.get("toolFormerData") if isinstance(bubble, dict) else None
+        if isinstance(tool, dict) and tool.get("toolCallId") == tool_call_id:
+            model = str((_json_object(tool.get("params"), {}) or {}).get("model") or "").lower()
+            return model if CURSOR_MODEL_ID_RE.fullmatch(model) else ""
+    return ""
+
+
+def _fork_prefix_length(header):
+    """Return how many leading bubbles a forked subagent copied from its parent."""
+    info = _subagent_info(header)
+    if not info.get("forkedFromComposerId"):
+        return 0
+    return _safe_int(info.get("conversationLengthAtSpawn"))
 
 
 def _text_from_content(content):
@@ -155,10 +230,16 @@ def _workspace_path(*values):
     return ""
 
 
-def _model(composer, header=None):
+def cursor_model_name(composer, header=None):
     config = composer.get("modelConfig") if isinstance(composer, dict) else {}
     if isinstance(config, dict) and config.get("modelName"):
-        return str(config["modelName"])
+        name = str(config["modelName"])
+        for row in config.get("selectedModels") or []:
+            model_id = str(row.get("modelId") or "") if isinstance(row, dict) else ""
+            if (model_id and name.startswith(model_id + "-") and
+                    CURSOR_EFFORT_SUFFIX_RE.fullmatch(name[len(model_id):])):
+                return model_id
+        return name
     for value in (composer, header):
         if isinstance(value, dict) and value.get("model"):
             return str(value["model"])
@@ -274,7 +355,10 @@ class CursorRuntimeAdapter:
             composer_id = str(composer_id)
             header = _json_object(raw_header, {})
             composer = composers.get(composer_id, {})
+            info = _subagent_info(header)
             result[composer_id] = {
+                "parent_id": str(info.get("parentComposerId") or ""),
+                "role": _agent_role(info.get("subagentTypeName")),
                 "workspace_id": str(workspace_id or ""),
                 "created_at": _safe_int(
                     created_at or header.get("createdAt") or composer.get("createdAt")
@@ -291,7 +375,7 @@ class CursorRuntimeAdapter:
                 ),
                 "title": _compact(header.get("name") or composer.get("name")),
                 "project": _workspace_path(header, composer),
-                "model": _model(composer, header),
+                "model": cursor_model_name(composer, header),
             }
         return result
 
@@ -308,12 +392,15 @@ class CursorRuntimeAdapter:
         self._metadata_rows = {}
 
     def _transcript_paths(self):
-        pattern = str(
-            self.projects_root / "*" / "agent-transcripts" / "*" / "*.jsonl"
-        )
-        if self.path_cache is not None:
-            return self.path_cache.paths(pattern)
-        return glob.glob(pattern)
+        transcripts = self.projects_root / "*" / "agent-transcripts" / "*"
+        paths = []
+        for pattern in (transcripts / "*.jsonl", transcripts / "subagents" / "*.jsonl"):
+            pattern = str(pattern)
+            paths.extend(
+                self.path_cache.paths(pattern) if self.path_cache is not None
+                else glob.glob(pattern)
+            )
+        return paths
 
     def _legacy_records(self):
         metadata = self.metadata_index()
@@ -321,14 +408,18 @@ class CursorRuntimeAdapter:
         request_revisions = self.request_revision_index()
         for path in self._transcript_paths():
             session_id = os.path.basename(path).rsplit(".", 1)[0]
-            if os.path.basename(os.path.dirname(path)) != session_id:
+            container = os.path.dirname(path)
+            nested = os.path.basename(container) == "subagents"
+            if nested:
+                container = os.path.dirname(container)
+            elif os.path.basename(container) != session_id:
                 continue
             row = metadata.get(session_id) or {}
-            if row.get("is_subagent"):
-                continue
-            project_dir = os.path.basename(
-                os.path.dirname(os.path.dirname(os.path.dirname(path)))
+            spawned = nested or bool(row.get("is_subagent"))
+            parent_id = row.get("parent_id") or (
+                os.path.basename(container) if nested else ""
             )
+            project_dir = os.path.basename(os.path.dirname(os.path.dirname(container)))
             project = row.get("project") or self.project_decoder(project_dir)
             trace_mtime = self._mtime(path)
             metadata_mtime = max(
@@ -346,6 +437,13 @@ class CursorRuntimeAdapter:
                 "request_revision": request_revisions.get(session_id, ""),
                 "title": row.get("title") or None,
                 "model": row.get("model") or "unknown",
+                "agent_id": cursor_agent_id(session_id),
+                "agent_kind": "spawned" if spawned else "root",
+                "agent_parent_id": (
+                    cursor_agent_id(parent_id)
+                    if spawned and parent_id and parent_id != session_id else None
+                ),
+                "agent_role": row.get("role") or "",
             }
             previous = by_id.get(session_id)
             if not previous or (trace_mtime, path) > (
@@ -489,6 +587,10 @@ class CursorRuntimeAdapter:
             "request_revision": record["request_revision"],
             "title": record["title"],
             "model": record["model"],
+            "agent_id": record["agent_id"],
+            "agent_kind": record["agent_kind"],
+            "agent_parent_id": record["agent_parent_id"],
+            "agent_role": record["agent_role"],
         } for record in self._legacy_records())
 
     def _session_revision(self, session_id):
@@ -536,6 +638,11 @@ class CursorRuntimeAdapter:
                 header = _json_object(row[6], {})
                 composer = _json_object(composer_row[0], {}) if composer_row else {}
                 ordered = composer.get("fullConversationHeadersOnly") or []
+                if not isinstance(ordered, list):
+                    ordered = []
+                inherited = self._verified_fork_prefix(connection, header, ordered)
+                if inherited:
+                    ordered = ordered[inherited:]
                 bubble_ids = [
                     str(item.get("bubbleId"))
                     for item in ordered[:self.max_bubbles + 1]
@@ -571,6 +678,29 @@ class CursorRuntimeAdapter:
             "checkpoint_at": _safe_int(row[5]),
             "is_subagent": bool(row[4]),
         }
+
+    @staticmethod
+    def _verified_fork_prefix(connection, header, ordered):
+        """Count leading bubbles proven to be copies of the fork parent's history."""
+        limit = min(_fork_prefix_length(header), len(ordered))
+        if limit <= 0:
+            return 0
+        parent_id = str(_subagent_info(header).get("forkedFromComposerId") or "")
+        parent_row = connection.execute(
+            "SELECT value FROM cursorDiskKV WHERE key=?", ("composerData:" + parent_id,),
+        ).fetchone()
+        parent = _json_object(parent_row[0], {}) if parent_row else {}
+        parent_ordered = parent.get("fullConversationHeadersOnly") or []
+        if not isinstance(parent_ordered, list):
+            return 0
+        count = 0
+        for own, inherited in zip(ordered[:limit], parent_ordered):
+            own_id = own.get("bubbleId") if isinstance(own, dict) else None
+            parent_bubble = inherited.get("bubbleId") if isinstance(inherited, dict) else None
+            if not own_id or own_id != parent_bubble:
+                break
+            count += 1
+        return count
 
     @staticmethod
     def _empty_session(source, detail, warning):
@@ -753,6 +883,7 @@ class CursorRuntimeAdapter:
             return None
         spans = request_spans(source.get("id")) if enriched else []
         composer = snapshot_data.get("composer") or {}
+        spawn_model = cursor_spawn_model(snapshot_data.get("header"), snapshot) if enriched else ""
         latest_context = int(composer.get("contextTokensUsed") or 0)
         latest_window = int(composer.get("contextTokenLimit") or 0)
         context_rows = cursor_context_estimates(groups, latest_context, latest_window)
@@ -762,7 +893,10 @@ class CursorRuntimeAdapter:
         series, executions, trace = [], [], []
         wait_samples, performance_samples, active_intervals = [], [], []
         first_ts = last_ts = 0.0
-    
+        claimed_request_ids = frozenset(
+            str(group.get("request_id")) for group in groups if group.get("request_id")
+        )
+
         for position, group in enumerate(groups):
             idx = position + 1
             start_ts = float(group.get("start_ts") or 0)
@@ -775,7 +909,11 @@ class CursorRuntimeAdapter:
                 (bubble.get("turnDurationMs") or 0 for bubble in bubbles if isinstance(bubble, dict)),
                 default=0,
             )
-            timing = cursor_turn_timing(spans, start_ts, next_start, terminal_ts, turn_duration_ms)
+            timing = cursor_turn_timing(
+                spans, start_ts, next_start, terminal_ts, turn_duration_ms,
+                request_id=str(group.get("request_id") or ""),
+                claimed_request_ids=claimed_request_ids,
+            )
             end_ts = timing.get("end_ts") or terminal_ts or start_ts
             active_intervals.extend(timing.get("active_intervals") or [])
             model = str(group.get("model") or source.get("model") or "unknown")
@@ -788,7 +926,7 @@ class CursorRuntimeAdapter:
             reasoning_tokens = int(visible["reasoning_tokens"])
             output_tokens = assistant_tokens + reasoning_tokens
             model_calls = cursor_model_call_count(bubbles)
-            variant = cursor_price_variant(composer, model)
+            variant = cursor_price_variant(composer, model, spawn_model)
             pricing_at = end_ts or start_ts
             price, _ = price_for(model, "cursor", variant, at=pricing_at)
             pricing_supported = any(float(value or 0) > 0 for value in price.values())
@@ -941,7 +1079,9 @@ class CursorRuntimeAdapter:
                            "reasoning": reasoning_tokens, "retrieval": retrieval,
                            "fresh_input": context_tokens, "cache": 0, "cache_read": 0,
                            "cache_write": 0, "total": context_tokens + output_tokens},
-                "cost": execution_cost, "cost_breakdown": cost_breakdown, "tools": tools,
+                "cost": execution_cost,
+                "discount_usd": float(getattr(cost_breakdown, "discount_usd", 0.0)),
+                "cost_breakdown": dict(cost_breakdown), "tools": tools,
                 "tool_count": len(tools), "model_calls": model_calls,
                 "reasoning_tokens": reasoning_tokens, "reasoning_duration_ms": reasoning_ms,
                 "context_tokens": context_tokens, "context_window": context_window,
@@ -953,10 +1093,11 @@ class CursorRuntimeAdapter:
                 "failed_attempts": timing.get("failed_attempts") or 0,
                 "retries": timing.get("retries") or 0,
                 "timing_basis": timing.get("timing_basis"), "pricing_variant": variant,
-                "summary": (f"Execution {idx}: {len(tools)} tools · ${execution_cost:.3f} local estimate"
+                "summary": (f"Execution {idx}: {len(tools)} tools · {format_usd(execution_cost)} local estimate"
                             if cost_available else f"Execution {idx}: {len(tools)} tools · cost unavailable"),
                 "user_message": user_text, "user_input": user_text,
                 "availability": execution_availability,
+                "completed": bool(group.get("completed")),
             }
             executions.append(execution)
             tot["input"] += context_tokens
@@ -1018,7 +1159,7 @@ class CursorRuntimeAdapter:
         if not active_s:
             active_s = sum(float(execution.get("duration_ms") or 0) / 1000.0 for execution in executions)
         source = dict(source)
-        primary_variant = cursor_price_variant(composer, primary_model)
+        primary_variant = cursor_price_variant(composer, primary_model, spawn_model)
         primary_price, _ = price_for(primary_model, "cursor", primary_variant)
         pricing_supported = any(float(value or 0) > 0 for value in primary_price.values())
         pricing_note = cursor_pricing_note(primary_model, primary_variant, pricing_supported)
@@ -1059,6 +1200,8 @@ class CursorRuntimeAdapter:
             wait_samples, availability=availability,
         )
         state["throughput"] = throughput
+        # Every execution, not only the bounded detail list, so totals reconcile.
+        state["discount_usd"] = sum(float(e.get("discount_usd") or 0) for e in executions)
         state["token_estimate"] = True
         state["estimation"] = {
             "basis": "one context snapshot per execution plus trace-visible model text",
@@ -1079,8 +1222,8 @@ class CursorRuntimeAdapter:
         """Build a cross-session Cursor row from the same local-estimate contract."""
         compat = self._require_compatibility()
         CURRENT_SESSION_CONTEXT_SAMPLES = compat["context_sample_limit"]
-        analyze_language_signal_turns = compat["analyze_language_signal_turns"]
-        attach_language_signals = compat["attach_language_signals"]
+        attach_work_requests = compat["attach_work_requests"]
+        work_on = compat["work_insights_enabled"]()
         metric_availability = compat["metric_availability"]
         recompute = compat["recompute"]
         summarize_tool_evidence = compat["summarize_tool_evidence"]
@@ -1110,8 +1253,14 @@ class CursorRuntimeAdapter:
                     target_availability.get(metric) is True or value is True
                 )
 
+        cache_tracker = CacheRequestTracker(
+            "cursor", cache_reported=False, discount_price_list="cursor", discount_channel="any",
+        )
         for execution in executions:
             model = execution.get("model") or "unknown"
+            cache_tracker.observe(
+                execution.get("ts"), model, {}, start_ts=execution.get("start_ts"),
+            )
             token_data = execution.get("tokens") or {}
             execution_availability = execution.get("availability") or availability
             input_available = execution_availability.get("input_tokens") is True
@@ -1122,6 +1271,7 @@ class CursorRuntimeAdapter:
                 output_tokens, int(execution.get("reasoning_tokens") or 0)
             ))
             execution_cost = float(execution.get("cost") or 0)
+            execution_discount = float(execution.get("discount_usd") or 0)
             stats = model_stats.setdefault(model, {
                 "cost": 0.0, "tokens": 0, "input_tokens": 0,
                 "output_tokens": 0, "cache_read_tokens": 0,
@@ -1130,6 +1280,7 @@ class CursorRuntimeAdapter:
                 "reasoning_unavailable_executions": 0,
                 "token_covered_executions": 0,
                 "io_covered_executions": 0,
+                "io_covered_input_tokens": 0, "io_covered_output_tokens": 0,
                 "cost_covered_executions": 0,
                 "cost_covered_output_tokens": 0, "executions": 0,
                 "cost_covered_cost": 0.0,
@@ -1137,6 +1288,8 @@ class CursorRuntimeAdapter:
             })
             merge_execution_availability(stats, execution_availability)
             stats["cost"] += execution_cost
+            if execution_discount:
+                stats["discount_usd"] = stats.get("discount_usd", 0.0) + execution_discount
             stats["tokens"] += input_tokens + output_tokens
             stats["input_tokens"] += input_tokens
             stats["output_tokens"] += output_tokens
@@ -1149,6 +1302,8 @@ class CursorRuntimeAdapter:
                 stats["reasoning_unavailable_executions"] += 1
             if input_available and output_available:
                 stats["io_covered_executions"] += 1
+                stats["io_covered_input_tokens"] += input_tokens
+                stats["io_covered_output_tokens"] += output_tokens
             if execution_availability.get("cost") is True and output_available:
                 stats["cost_covered_executions"] += 1
                 stats["cost_covered_output_tokens"] += output_tokens
@@ -1169,13 +1324,17 @@ class CursorRuntimeAdapter:
                     "reasoning_unavailable_executions": 0,
                     "token_covered_executions": 0,
                     "io_covered_executions": 0,
+                    "io_covered_input_tokens": 0, "io_covered_output_tokens": 0,
                     "cost_covered_executions": 0,
                     "cost_covered_output_tokens": 0, "executions": 0,
                     "cost_covered_cost": 0.0,
                     "availability": {},
                 })
+                before = counter_snapshot(daily)
                 merge_execution_availability(daily, execution_availability)
                 daily["cost"] += execution_cost
+                if execution_discount:
+                    daily["discount_usd"] = daily.get("discount_usd", 0.0) + execution_discount
                 daily["input_tokens"] += input_tokens
                 daily["output_tokens"] += output_tokens
                 if output_available:
@@ -1187,11 +1346,14 @@ class CursorRuntimeAdapter:
                     daily["reasoning_unavailable_executions"] += 1
                 if input_available and output_available:
                     daily["io_covered_executions"] += 1
+                    daily["io_covered_input_tokens"] += input_tokens
+                    daily["io_covered_output_tokens"] += output_tokens
                 if execution_availability.get("cost") is True and output_available:
                     daily["cost_covered_executions"] += 1
                     daily["cost_covered_output_tokens"] += output_tokens
                     daily["cost_covered_cost"] += execution_cost
                 daily["executions"] += 1
+                record_hour(daily, ts, before)
             duration_s = float(execution.get("duration_ms") or 0) / 1000.0
             if output_tokens and duration_s:
                 performance_samples.append({
@@ -1234,21 +1396,24 @@ class CursorRuntimeAdapter:
             int((state.get("tokens") or {}).get("input") or 0),
             int((state.get("tokens") or {}).get("output") or 0),
             model_stats, list(model_daily.values()), performance_samples, wait_samples,
-            availability,
+            availability, discount_usd=state.get("discount_usd"),
+            cache_request=cache_tracker.facts(),
         )
         row["token_estimate"] = bool(state.get("token_estimate"))
         row["provenance"] = usage_provenance([row])
         row["usage_basis"] = row["provenance"]["usage_basis"]
-        turns = []
-        for execution in executions:
-            ts = float(execution.get("ts") or 0)
-            turns.append({
-                "ts": ts,
-                "text": execution.get("user_input") or "",
-                "model": execution.get("model") or "unknown",
-            })
-        signal_rollups, signal_events = analyze_language_signal_turns(turns)
-        attach_language_signals(row, signal_rollups, signal_events)
+        attach_work_requests(
+            row,
+            [{"ts": float(execution.get("ts") or 0), "text": execution.get("user_input") or "",
+              "model": execution.get("model") or "unknown"} for execution in executions],
+            # One event per execution; it carries the execution's own model-call count, or None when unrecorded.
+            events=[(float(execution.get("ts") or 0), float(execution.get("cost") or 0),
+                     execution.get("model") or "", "", int(execution.get("model_calls") or 0) or None)
+                    for execution in executions] if work_on else (),
+            actions=[_work_tool_action("mcp__" if tool.get("kind") == "mcp" else tool.get("display") or tool.get("name"), None,
+                                       float(execution.get("ts") or 0))
+                     for execution in executions for tool in execution.get("tools") or []] if work_on else (),
+        )
         calls = []
         for execution in executions:
             for tool in execution.get("tools") or []:
@@ -1263,10 +1428,70 @@ class CursorRuntimeAdapter:
                    (execution.get("tokens") or {}).get("input") or 0) > 0
         ]
         row["primary_model"] = state.get("primary_model") or source.get("model") or "unknown"
+        row["latest_model"] = latest_model(
+            ((execution.get("ts"), execution.get("model")) for execution in executions),
+            state.get("latest_model") or row["primary_model"],
+        )
         row["terminal"] = False
         row["tool_calls"] = int((state.get("tools") or {}).get("total_calls") or 0)
         row["tool_errors"] = int((state.get("tools") or {}).get("total_errors") or 0)
+        row["_agent_records"] = [self._agent_record(source, state, row)]
         return row
+
+    @staticmethod
+    def _agent_record(source, state, row):
+        executions = state.get("executions") or []
+        availability = state.get("availability") or {}
+        tokens = state.get("tokens") or {}
+        timing = state.get("timing") or {}
+        start_ts = float(timing.get("start_ts") or 0) or None
+        last_ts = float(timing.get("end_ts") or 0) or None
+        terminal = bool(executions and executions[-1].get("completed"))
+        last_activity = last_ts or float(source.get("mtime") or 0) or None
+        activity_state = (
+            "complete" if terminal
+            else "working" if last_activity and time.time() - last_activity <= 90
+            else "incomplete"
+        )
+        spawned = source.get("agent_kind") == "spawned"
+        return {
+            "id": source.get("agent_id") or cursor_agent_id(source.get("id")),
+            "parent_id": source.get("agent_parent_id") if spawned else None,
+            "session_id": source.get("id"),
+            "runtime": "cursor",
+            "client": "Cursor",
+            "kind": "spawned" if spawned else "root",
+            "depth": None,
+            "label": "",
+            "role": source.get("agent_role") or None,
+            "model": row.get("primary_model") or source.get("model") or "unknown",
+            "started_at": start_ts,
+            "ended_at": last_ts if terminal else None,
+            "last_activity_at": last_activity,
+            "activity_state": activity_state,
+            "input_tokens": int(tokens.get("input") or 0),
+            "output_tokens": int(tokens.get("output") or 0),
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0,
+            "reasoning_tokens": sum(
+                int(execution.get("reasoning_tokens") or 0) for execution in executions
+            ),
+            "tokens": int(state.get("total_tokens") or 0),
+            "tokens_available": availability.get("tokens") is True,
+            "cost": float(state.get("total_cost") or 0),
+            "cost_available": availability.get("cost") is True,
+            "executions": len(executions),
+            "attempts": sum(int(execution.get("attempts") or 0) for execution in executions),
+            "retries": sum(int(execution.get("retries") or 0) for execution in executions),
+            "failed_attempts": sum(
+                int(execution.get("failed_attempts") or 0) for execution in executions
+            ),
+            "tool_calls": int(row.get("tool_calls") or 0),
+            "work_time_s": (
+                float(timing.get("duration_s") or 0)
+                if timing.get("duration_available") else None
+            ),
+        }
 
     def deletion_plan(self, source):
         if isinstance(source, SessionSource) and source.locator.kind == "transcript":

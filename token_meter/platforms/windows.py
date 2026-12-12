@@ -13,7 +13,6 @@ from .base import (
 
 
 CREATE_NEW_PROCESS_GROUP = 0x00000200
-DETACHED_PROCESS = 0x00000008
 CREATE_NO_WINDOW = 0x08000000
 
 
@@ -70,7 +69,10 @@ class WindowsPlatformServices:
             )
         flags = CREATE_NO_WINDOW
         if purpose is ProcessPurpose.DETACHED:
-            flags |= CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS
+            # Not DETACHED_PROCESS: Windows PowerShell started without any
+            # console exits silently before the update helper runs. A hidden
+            # console still outlives the server that launched it.
+            flags |= CREATE_NEW_PROCESS_GROUP
         return ProcessOptions(
             close_fds=True,
             hidden_window=True,
@@ -93,7 +95,7 @@ class WindowsPlatformServices:
             destination_label="Trash",
         )
 
-    def update_plan(self, source_root, checkout, status_path):
+    def update_plan(self, source_root, checkout, status_path, retry_revision=""):
         script = ntpath.join(str(source_root), "scripts", "update-windows.ps1")
         return UpdatePlan(
             supported=True,
@@ -103,10 +105,36 @@ class WindowsPlatformServices:
                 "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
                 "-File", script, str(checkout), str(status_path),
             ),
+            # The server runs from the runtime folder, and Windows cannot
+            # rename a folder that a live process uses as its working
+            # directory; the helper's installer must rename that runtime.
+            working_directory=str(checkout),
         )
 
     def agent_launcher(self, source_root):
         return ntpath.join(str(source_root), "scripts", "run-token-meter-mcp.cmd")
 
     def capabilities(self):
-        return PlatformCapabilities(paths=True, detached_process=True, trash=True)
+        # Cold indexing stays sequential until worker processes are verified on
+        # a Windows host (console inheritance, reinstall moves, parent exit).
+        return PlatformCapabilities(
+            paths=True, detached_process=True, trash=True, parallel_index=False,
+        )
+
+    def lower_background_priority(self):
+        return False
+
+    def set_background_mode(self, yielding):
+        return False
+
+    def memory_pressure(self):
+        return None
+
+    def cpu_activity(self):
+        return None
+
+    def power_constrained(self):
+        return None
+
+    def power_source(self):
+        return None

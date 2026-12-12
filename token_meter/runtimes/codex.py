@@ -1,6 +1,7 @@
 """Native adapter for Codex JSONL session evidence."""
 
 import glob
+import hashlib
 import json
 import math
 import os
@@ -28,7 +29,12 @@ from token_meter.contracts import (
     TurnSummary,
     UsageEvidence,
 )
+from token_meter.domain.branches import normalize_branch
+from token_meter.domain.usage import latest_model
+from token_meter.domain.cache_window import CacheRequestTracker
+from token_meter.domain.tools import session_capabilities
 from token_meter.domain.usage import normalize_reported_token_count
+from token_meter.models.discounts import channel_from_provider_name
 
 
 DEFAULT_MODEL = "gpt-5.6-sol"
@@ -92,11 +98,18 @@ def _numeric_usage_signature(value):
 
 
 def _token_events(rows, default_model="unknown-model"):
+    return _token_events_with_contextless(rows, default_model)[0]
+
+
+def _token_events_with_contextless(rows, default_model="unknown-model"):
     model = default_model
     events = []
+    contextless = 0
+    before_first_turn = True
     for row_index, row in enumerate(rows):
         payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
         if row.get("type") == "turn_context":
+            before_first_turn = False
             model = str(payload.get("model") or model)
         if payload.get("type") != "token_count":
             continue
@@ -104,13 +117,15 @@ def _token_events(rows, default_model="unknown-model"):
         last = _numeric_usage_signature(info.get("last_token_usage"))
         if not last:
             continue
+        if before_first_turn:
+            contextless += 1
         events.append((
             row_index,
             model,
             last,
             _numeric_usage_signature(info.get("total_token_usage")),
         ))
-    return tuple(events)
+    return tuple(events), contextless
 
 
 def _token_events_match(left, right):
@@ -131,6 +146,16 @@ def _context_model(payload, current_model, source_model):
     return str(trace_model or current_model or "unknown-model")
 
 
+def _pricing_variant(payload):
+    """Use only explicit service-tier evidence; never infer speed from effort."""
+    tier = payload.get("service_tier")
+    if tier in (None, "auto", "default", "standard"):
+        return ""
+    if tier in ("priority", "fast"):
+        return "fast"
+    return "unsupported"
+
+
 def _resolved_token_events(events, source_model):
     """Normalize internal auto-review event markers for lineage matching."""
     resolved_model = str(source_model or "unknown-model")
@@ -146,13 +171,49 @@ def _token_events_for_source(rows, default_model, source_model):
     return _resolved_token_events(_token_events(rows, default_model), source_model)
 
 
-def _inherited_token_prefix(child_events, parent_events):
+def _contextless_token_event_count(rows):
+    count = 0
+    for row in rows:
+        if row.get("type") == "turn_context":
+            break
+        payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+        info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
+        if payload.get("type") == "token_count" and _numeric_usage_signature(
+            info.get("last_token_usage")
+        ):
+            count += 1
+    return count
+
+
+def _copied_parent_window(child_events, parent_events, contextless):
+    """Count leading child events copied from any parent window, by cumulative totals."""
+    child_events = child_events[:contextless]
+    if not child_events or not child_events[0][3]:
+        return 0
+    first = child_events[0]
+    for offset, parent in enumerate(parent_events):
+        if parent[2] != first[2] or parent[3] != first[3]:
+            continue
+        count = 0
+        for child, copied in zip(child_events, parent_events[offset:]):
+            if not child[3] or child[2] != copied[2] or child[3] != copied[3]:
+                break
+            count += 1
+        return count
+    return 0
+
+
+def _inherited_token_prefix(child_events, parent_events, contextless=0):
     count = 0
     for child, parent in zip(child_events, parent_events):
         if not _token_events_match(child, parent):
             break
         count += 1
-    return count
+    if count:
+        return count
+    # Paginated forks copy a later parent window before the child's first
+    # turn_context, so those events carry no model evidence of their own.
+    return _copied_parent_window(child_events, parent_events, contextless)
 
 
 def _corrected_rows(rows, inherited_count, default_model="unknown-model"):
@@ -233,6 +294,46 @@ def _compact(value, limit=90):
     return value[:limit - 1] + "…" if len(value) > limit else value
 
 
+def _safe_agent_display(value, limit, *, nickname=False):
+    """Keep short agent identifiers, never arbitrary provider prose."""
+    if not isinstance(value, str):
+        return ""
+    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+        return ""
+    text = " ".join(value.split())
+    lowered = text.lower()
+    if not text or len(text) > limit:
+        return ""
+    if (
+        text.startswith(("/", "\\", "~", "./", "../"))
+        or re.match(r"^[A-Za-z]:[\\/]", text)
+        or "://" in text
+        or lowered.startswith(("bearer ", "sk-", "-----begin "))
+        or any(marker in lowered for marker in (
+            "api_key=", "api-key=", "secret=", "token=",
+        ))
+    ):
+        return ""
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", text):
+        return text
+    if nickname and re.fullmatch(
+        r"[A-Z][a-z]{1,31} (?:[A-Z][a-z]{1,31}|[0-9]{1,3})", text,
+    ):
+        return text
+    return ""
+
+
+def _opaque_agent_id(physical_trace_id):
+    """Return a stable public agent ID without exposing provider trace identity."""
+    physical = str(physical_trace_id or "")
+    if not physical:
+        return ""
+    digest = hashlib.sha256(
+        b"token-meter:codex-agent:v1\0" + physical.encode("utf-8", "replace")
+    ).hexdigest()
+    return "codex-agent-" + digest
+
+
 def _catalog(dynamic_tools):
     result = []
     for item in dynamic_tools or []:
@@ -249,6 +350,7 @@ def _catalog(dynamic_tools):
             namespace = str(child.get("namespace") or parent_namespace or "unknown")
             kind = "tool"
             raw_name = name
+            host_provided = False
             if name.startswith("mcp__"):
                 parts = name.split("__")
                 namespace = parts[1] if len(parts) > 1 and parts[1] else "mcp"
@@ -258,17 +360,25 @@ def _catalog(dynamic_tools):
                 namespace = parts[1] if len(parts) > 1 and parts[1] else "mcp"
                 raw_name = "mcp__{}__{}".format(namespace, name)
                 kind = "mcp"
+            elif isinstance(children, list) and namespace not in CODEX_BUILTIN_NAMESPACES:
+                # Codex calls its grouped app tools as mcp__<namespace>__<tool>.
+                raw_name = "mcp__{}__{}".format(namespace, name)
+                kind = "mcp"
+                host_provided = True
             definition = {
                 "description": child.get("description") or "",
                 "inputSchema": child.get("inputSchema") or child.get("input_schema") or {},
             }
-            result.append({
+            entry = {
                 "namespace": namespace,
                 "name": raw_name,
                 "kind": kind,
                 "defer_loading": bool(child.get("deferLoading", parent_deferred)),
                 "definition_tokens": len(json.dumps(definition, sort_keys=True)) // 4,
-            })
+            }
+            if host_provided:
+                entry["host_provided"] = True
+            result.append(entry)
     return result[:240]
 
 
@@ -277,6 +387,76 @@ def _catalog_counts(catalog):
     deferred = sum(1 for row in catalog or () if row.get("defer_loading"))
     return advertised, max(0, advertised - deferred), deferred
 
+
+CODEX_BUILTIN_NAMESPACES = frozenset({
+    "", "collaboration", "clock", "web", "multi_agent_v1", "image_gen", "functions",
+})
+_CODEX_NESTED_CALL_RE = re.compile(r"\btools\.([A-Za-z0-9_\-]+?)__([A-Za-z0-9_\-]+)\s*\(")
+
+
+# Grouped dynamic tools the Codex app provides itself; not user-configurable MCP servers.
+CODEX_HOST_TOOL_GROUPS = frozenset({"codex_app", "plugin_management", "chrome_extension"})
+
+
+def codex_mcp_tool_name(name, namespace):
+    """Return one identity for app/MCP tools Codex labels as `S` or `mcp__S`."""
+    namespace = str(namespace or "")
+    if not name or str(name).startswith("mcp__"):
+        return name
+    if namespace.startswith("mcp__"):
+        server = namespace.split("__")[1]
+    elif "__" not in namespace:
+        server = namespace
+    else:
+        server = ""
+    if server and server not in CODEX_BUILTIN_NAMESPACES:
+        return "mcp__{}__{}".format(server, name)
+    return name
+
+
+def codex_host_provided(name):
+    parts = str(name or "").split("__")
+    return len(parts) > 2 and parts[0] == "mcp" and parts[1] in CODEX_HOST_TOOL_GROUPS
+
+
+def codex_nested_tool_names(code):
+    """Return MCP/app tool calls made inside a code-mode `exec` block."""
+    names = []
+    for match in _CODEX_NESTED_CALL_RE.finditer(str(code or "")):
+        prefix, leaf = match.group(1), match.group(2)
+        if prefix == "mcp":
+            server, _, tool = leaf.partition("__")
+            if server and tool:
+                names.append("mcp__{}__{}".format(server, tool))
+        elif prefix not in CODEX_BUILTIN_NAMESPACES:
+            names.append("mcp__{}__{}".format(prefix, leaf))
+    return names
+
+
+def _loaded_skill_names(objs, skill_names_from_value):
+    """Return skill names Codex advertised to the session; None when unrecorded."""
+    names = None
+    for obj in objs or ():
+        payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+        texts = []
+        if obj.get("type") == "world_state":
+            state = payload.get("state") if isinstance(payload.get("state"), dict) else {}
+            host = state.get("host_skills") if isinstance(state.get("host_skills"), dict) else {}
+            if isinstance(host.get("body"), str):
+                texts.append(host["body"])
+        elif payload.get("type") == "message" and payload.get("role") == "developer":
+            for block in payload.get("content") or ():
+                text = block.get("text") if isinstance(block, dict) else None
+                if isinstance(text, str) and "<skills_instructions>" in text:
+                    texts.append(text.split("<skills_instructions>", 1)[1].split("</skills_instructions>", 1)[0])
+        for text in texts:
+            names = names if names is not None else set()
+            names.update(skill_names_from_value(text))
+    return names
+
+
+# Bounds the discovery metadata handed to each cold-index worker process.
+WORKER_STATE_MAX_ENTRIES = 20000
 
 class CodexRuntimeAdapter:
     """Own Codex discovery, revisions, normalized parsing, and legacy projection."""
@@ -295,8 +475,14 @@ class CodexRuntimeAdapter:
                  max_detail_turns=MAX_DETAIL_TURNS,
                  max_tool_events=MAX_TOOL_EVENTS,
                  default_model=DEFAULT_MODEL,
-                 token_event_cache_limit=TOKEN_EVENT_CACHE_LIMIT):
+                 token_event_cache_limit=TOKEN_EVENT_CACHE_LIMIT,
+                 archived_root=None):
         self.sessions_root = Path(os.path.abspath(os.path.expanduser(str(sessions_root))))
+        # Codex moves archived threads into one flat folder beside ``sessions``.
+        self.archived_root = (
+            Path(os.path.abspath(os.path.expanduser(str(archived_root))))
+            if archived_root else None
+        )
         self.index_path = Path(os.path.abspath(os.path.expanduser(str(index_path))))
         self.project_resolver = project_resolver or (lambda value: value)
         self.compatibility = dict(compatibility or {})
@@ -311,12 +497,59 @@ class CodexRuntimeAdapter:
         self._index_rows = {}
         self._records_by_path = {}
         self._record_by_physical_id = {}
+        self._agent_record_by_physical_id = {}
+        # Optional ``callable(paths) -> [(path, cache_entry)]`` that reads missing
+        # trace heads elsewhere (a worker pool) before the sequential pass.
+        self.metadata_prefetch = None
 
-    def _paths(self):
-        pattern = str(self.sessions_root / "*" / "*" / "*" / "*.jsonl")
+    def _prefetch_metadata(self, paths):
+        """Fill missing trace-head metadata through ``metadata_prefetch``; misses read in-process."""
+        if self.metadata_prefetch is None:
+            return
+        missing = []
+        for path in paths:
+            path = os.path.abspath(os.path.expanduser(str(path)))
+            cached = self._metadata_cache.get(path)
+            if cached and cached.get("signature") == _file_signature(path):
+                continue
+            missing.append(path)
+        if not missing:
+            return
+        try:
+            entries = self.metadata_prefetch(missing) or ()
+        except Exception:
+            return
+        wanted = set(missing)
+        for path, entry in entries:
+            # ``metadata`` revalidates each entry against the file before use.
+            if (path in wanted and isinstance(entry, dict)
+                    and isinstance(entry.get("metadata"), dict)
+                    and isinstance(entry.get("signature"), tuple)):
+                self._metadata_cache[path] = entry
+
+    def metadata_cache_entry(self, path):
+        """Read one trace head and return its cache entry (a worker's result)."""
+        path = os.path.abspath(os.path.expanduser(str(path)))
+        self.metadata(path)
+        return self._metadata_cache.get(path)
+
+    def _glob(self, pattern):
         if self.path_cache is not None:
             return self.path_cache.paths(pattern)
         return tuple(glob.glob(pattern))
+
+    def _paths(self):
+        live = self._glob(str(self.sessions_root / "*" / "*" / "*" / "*.jsonl"))
+        if self.archived_root is None:
+            return live
+        # A trace present in both folders is one thread; the live copy wins so
+        # an archive copy never double-counts its spend.
+        seen = {self._physical_id_from_path(path) for path in live}
+        archived = tuple(
+            path for path in self._glob(str(self.archived_root / "*.jsonl"))
+            if self._physical_id_from_path(path) not in seen
+        )
+        return tuple(live) + archived
 
     def _read_index(self):
         signature = _file_signature(self.index_path)
@@ -363,6 +596,38 @@ class CodexRuntimeAdapter:
         )
         return payload.get("parent_thread_id") or spawn.get("parent_thread_id")
 
+    @staticmethod
+    def _agent_metadata(payload):
+        """Keep only documented, content-free relationship metadata."""
+        source = payload.get("source") if isinstance(payload.get("source"), dict) else {}
+        subagent = source.get("subagent") if isinstance(source.get("subagent"), dict) else {}
+        spawn = (
+            subagent.get("thread_spawn")
+            if isinstance(subagent.get("thread_spawn"), dict)
+            else {}
+        )
+        direct_parent = str(payload.get("parent_thread_id") or "").strip()
+        spawn_parent = str(spawn.get("parent_thread_id") or "").strip()
+        raw_depth = spawn.get("depth")
+        depth = None
+        if not isinstance(raw_depth, bool):
+            try:
+                parsed_depth = int(raw_depth)
+                depth = parsed_depth if 0 <= parsed_depth <= 64 else None
+            except (TypeError, ValueError, OverflowError):
+                pass
+        return {
+            "agent_kind": (
+                "spawned" if spawn else "internal" if direct_parent else "root"
+            ),
+            "agent_parent_physical_id": direct_parent or spawn_parent or None,
+            "agent_depth": depth,
+            "agent_label": _safe_agent_display(
+                spawn.get("agent_nickname"), 80, nickname=True,
+            ),
+            "agent_role": _safe_agent_display(spawn.get("agent_role"), 64),
+        }
+
     def metadata(self, path):
         path = os.path.abspath(os.path.expanduser(str(path)))
         try:
@@ -389,6 +654,11 @@ class CodexRuntimeAdapter:
             "forked_from_id": None,
             "parent_thread_id": None,
             "lineage_parent_id": None,
+            "agent_kind": "root",
+            "agent_parent_physical_id": None,
+            "agent_depth": None,
+            "agent_label": "",
+            "agent_role": "",
             "cwd": None,
             "model": None,
             "model_provider": None,
@@ -423,6 +693,7 @@ class CodexRuntimeAdapter:
                             logical = str(payload.get("session_id") or physical)
                             forked = str(payload.get("forked_from_id") or "") or None
                             parent = str(self._parent_thread_id(payload) or "") or None
+                            agent_metadata = self._agent_metadata(payload)
                             metadata.update({
                                 "session_id": logical,
                                 "physical_trace_id": physical,
@@ -430,6 +701,7 @@ class CodexRuntimeAdapter:
                                 "forked_from_id": forked,
                                 "parent_thread_id": parent,
                                 "lineage_parent_id": forked or parent,
+                                **agent_metadata,
                             })
                             identity_seen = True
                         metadata["cwd"] = payload.get("cwd") or metadata["cwd"]
@@ -469,11 +741,35 @@ class CodexRuntimeAdapter:
         }
         return metadata
 
+    def export_worker_state(self):
+        """Return trace-head metadata so an index worker need not reread every trace.
+
+        Entries carry their file signature; ``metadata`` revalidates each one
+        against the file before use, so a stale entry is simply recomputed.
+        """
+        entries = list(self._metadata_cache.items())[:WORKER_STATE_MAX_ENTRIES]
+        return {"metadata": {
+            path: dict(entry, metadata=dict(entry.get("metadata") or {}))
+            for path, entry in entries
+        }}
+
+    def import_worker_state(self, state):
+        metadata = state.get("metadata") if isinstance(state, dict) else None
+        if not isinstance(metadata, dict):
+            return
+        for path, entry in list(metadata.items())[:WORKER_STATE_MAX_ENTRIES]:
+            if (isinstance(path, str) and isinstance(entry, dict)
+                    and isinstance(entry.get("metadata"), dict)
+                    and isinstance(entry.get("signature"), tuple)):
+                self._metadata_cache.setdefault(path, entry)
+
     def _records(self):
         index = self._read_index()
         records = []
         current = set()
-        for path in self._paths():
+        paths = self._paths()
+        self._prefetch_metadata(paths)
+        for path in paths:
             current.add(path)
             metadata = self.metadata(path)
             session_id = self._id_from_path(path, metadata)
@@ -492,6 +788,17 @@ class CodexRuntimeAdapter:
                 "forked_from_id": metadata.get("forked_from_id"),
                 "parent_thread_id": metadata.get("parent_thread_id"),
                 "lineage_parent_id": metadata.get("lineage_parent_id"),
+                "agent_kind": metadata.get("agent_kind") or "root",
+                "agent_parent_physical_id": metadata.get(
+                    "agent_parent_physical_id"
+                ),
+                "agent_parent_session_id": None,
+                "agent_id": _opaque_agent_id(physical_id),
+                "agent_parent_id": None,
+                "agent_session_id": None,
+                "agent_depth": metadata.get("agent_depth"),
+                "agent_label": metadata.get("agent_label") or "",
+                "agent_role": metadata.get("agent_role") or "",
                 "path": path,
                 "project": self.project_resolver(cwd),
                 "mtime": os.path.getmtime(path) if os.path.exists(path) else 0.0,
@@ -520,7 +827,53 @@ class CodexRuntimeAdapter:
             for physical_id, matches in records_by_physical_id.items()
             if len(matches) == 1
         }
+        self._agent_record_by_physical_id = {}
+        for physical_id, matches in records_by_physical_id.items():
+            identities = {
+                (
+                    str(match.get("logical_session_id") or ""),
+                    str(match.get("agent_parent_physical_id") or ""),
+                    str(match.get("agent_kind") or "root"),
+                    str(match.get("project") or ""),
+                    match.get("agent_depth"),
+                    str(match.get("agent_label") or ""),
+                    str(match.get("agent_role") or ""),
+                )
+                for match in matches
+            }
+            if len(identities) != 1:
+                continue
+            self._agent_record_by_physical_id[physical_id] = min(
+                matches,
+                key=lambda match: (
+                    not bool(match.get("_aggregation_canonical")),
+                    -float(match.get("mtime") or 0),
+                    -float(match.get("signature_mtime") or 0),
+                    str(match.get("path") or ""),
+                ),
+            )
         self._records_by_path = {record["path"]: record for record in records}
+        physical_ids_by_session = defaultdict(set)
+        for record in records:
+            physical_ids_by_session[record["id"]].add(
+                record["physical_trace_id"]
+            )
+        for record in records:
+            parent = self._agent_record_by_physical_id.get(
+                record.get("agent_parent_physical_id")
+            )
+            if (
+                parent
+                and parent.get("physical_trace_id") != record.get("physical_trace_id")
+                and not self._has_agent_cycle(record)
+            ):
+                record["agent_parent_id"] = parent.get("agent_id")
+                if parent.get("id") != record.get("id"):
+                    record["agent_parent_session_id"] = parent.get("id")
+            if record.get("agent_kind") == "root" or len(
+                physical_ids_by_session[record["id"]]
+            ) == 1:
+                record["agent_session_id"] = record["id"]
         for record in records:
             if record.get("observed_model") == AUTO_REVIEW_MODEL:
                 if self._has_auto_review_identity_cycle(record):
@@ -595,6 +948,14 @@ class CodexRuntimeAdapter:
             "parent_thread_id": record["parent_thread_id"],
             "lineage_parent_id": record["lineage_parent_id"],
             "lineage_revision": record["lineage_revision"],
+            "agent_kind": record["agent_kind"],
+            "agent_parent_session_id": record["agent_parent_session_id"],
+            "agent_id": record["agent_id"],
+            "agent_parent_id": record["agent_parent_id"],
+            "agent_session_id": record["agent_session_id"],
+            "agent_depth": record["agent_depth"],
+            "agent_label": record["agent_label"],
+            "agent_role": record["agent_role"],
             "session": os.path.basename(record["path"]),
             "path": record["path"],
             "project": record["project"],
@@ -664,21 +1025,46 @@ class CodexRuntimeAdapter:
             return (), 0, False
         return tuple(rows), corrupt, True
 
-    def _token_events_for_path(self, path, rows=None):
+    @staticmethod
+    def _iter_token_rows(path):
+        """Stream valid objects; fingerprints retain no transcript content."""
+        with open(path, encoding="utf-8") as handle:
+            for line in handle:
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    continue
+                if isinstance(row, dict):
+                    yield row
+
+    def _token_events_for_path(self, path, rows=None, *, require_available=False,
+                               default_model="unknown-model"):
         path = os.path.abspath(os.path.expanduser(str(path)))
         signature = _file_signature(path)
+        identity = _file_identity(path)
         cached = self._token_event_cache.get(path)
-        if cached and cached["signature"] == signature:
+        if (cached and cached["signature"] == signature
+                and cached["identity"] == identity
+                and cached["default_model"] == default_model):
             self._token_event_cache.move_to_end(path)
             return cached["events"]
-        if rows is None:
-            rows, _corrupt, available = self.load_rows(path)
-            if not available:
-                return ()
-        events = _token_events(rows)
+        try:
+            events, contextless = _token_events_with_contextless(
+                self._iter_token_rows(path) if rows is None else rows,
+                default_model,
+            )
+        except OSError:
+            if require_available:
+                raise
+            return ()
         self._token_event_cache[path] = {
             "signature": signature,
+            "identity": identity,
+            "default_model": default_model,
             "events": events,
+            "contextless": contextless,
         }
         self._token_event_cache.move_to_end(path)
         while len(self._token_event_cache) > self.token_event_cache_limit:
@@ -705,6 +1091,21 @@ class CodexRuntimeAdapter:
             if not parent_id:
                 return False
             current = self._record_by_physical_id.get(parent_id)
+        return False
+
+    def _has_agent_cycle(self, record):
+        """Reject cycles in explicit agent parentage independently of forks."""
+        seen = set()
+        current = record
+        while current:
+            physical_id = current.get("physical_trace_id")
+            if not physical_id or physical_id in seen:
+                return True
+            seen.add(physical_id)
+            parent_id = current.get("agent_parent_physical_id")
+            if not parent_id:
+                return False
+            current = self._agent_record_by_physical_id.get(parent_id)
         return False
 
     def _has_auto_review_identity_cycle(self, record):
@@ -784,22 +1185,28 @@ class CodexRuntimeAdapter:
         parent = self._record_by_physical_id.get(parent_id)
         if not parent or parent.get("path") == path:
             return None
-        rows, _corrupt, available = self.load_rows(path)
-        if not available:
+        try:
+            child_events = _resolved_token_events(
+                self._token_events_for_path(
+                    path, require_available=True, default_model=self.default_model,
+                ),
+                record.get("model"),
+            )
+        except OSError:
             return None
         inherited_prefix = 0
+        contextless = self._token_event_cache.get(path, {}).get("contextless", 0)
         accounting_parent = self._record_by_physical_id.get(
             record.get("lineage_parent_id")
         )
         if accounting_parent and not self._has_lineage_cycle(record):
-            child_events = _token_events_for_source(
-                rows, self.default_model, record.get("model"),
-            )
             parent_events = _resolved_token_events(
                 self._token_events_for_path(accounting_parent["path"]),
                 accounting_parent.get("model"),
             )
-            inherited_prefix = _inherited_token_prefix(child_events, parent_events)
+            inherited_prefix = _inherited_token_prefix(
+                child_events, parent_events, contextless,
+            )
         return {
             "model": str(record.get("model") or ""),
             "model_provider": str(record.get("model_provider") or "openai"),
@@ -830,7 +1237,9 @@ class CodexRuntimeAdapter:
             self._token_events_for_path(parent["path"]),
             parent.get("model"),
         )
-        inherited_count = _inherited_token_prefix(child_events, parent_events)
+        inherited_count = _inherited_token_prefix(
+            child_events, parent_events, _contextless_token_event_count(rows),
+        )
         return _corrected_rows(rows, inherited_count)
 
     def load(self, source, detail):
@@ -959,6 +1368,8 @@ class CodexRuntimeAdapter:
 
     def recompute_legacy(self, source):
         compat = self._require_compatibility()
+        # Codex records who serves the session (`openai`, `azure`, ...).
+        billing_channel = channel_from_provider_name(source.get("model_provider") or "openai")
         CHARS_PER_TOKEN = compat["chars_per_token"]
         analysis_block = compat["analysis_block"]
         build_insights = compat["build_insights"]
@@ -995,6 +1406,7 @@ class CodexRuntimeAdapter:
         objs = self._accounting_rows(source, objs)
     
         model = source.get("model") or "unknown-model"
+        pricing_variant = ""
         meta_cwd = source.get("project")
         tot = {"input": 0, "cache_write": 0, "cache_read": 0, "output": 0}
         cost = {"input": 0.0, "cache_write": 0.0, "cache_read": 0.0, "output": 0.0}
@@ -1036,6 +1448,7 @@ class CodexRuntimeAdapter:
                 continue
             if otype == "turn_context":
                 model = _context_model(payload, model, source.get("model"))
+                pricing_variant = _pricing_variant(payload)
                 meta_cwd = home_shorten(payload.get("cwd") or meta_cwd)
                 detail = " · ".join(x for x in [
                     model,
@@ -1130,6 +1543,7 @@ class CodexRuntimeAdapter:
     
             if ptype in ("function_call", "custom_tool_call", "web_search_call", "tool_search_call"):
                 name = payload.get("name") or ("web.search" if ptype == "web_search_call" else ptype.replace("_call", ""))
+                name = codex_mcp_tool_name(name, payload.get("namespace"))
                 call_id = payload.get("call_id") or payload.get("id") or f"call-{len(call_map) + 1}"
                 ident = tool_identity(name)
                 arguments = payload.get("arguments") or payload.get("input")
@@ -1212,13 +1626,15 @@ class CodexRuntimeAdapter:
                 input_complete = input_complete and usage["input_available"]
                 output_complete = output_complete and usage["output_available"]
                 idx = len(series) + 1
-                _, missing_price = price_for(model, "codex", at=ts)
+                event_variant = _pricing_variant(payload) if "service_tier" in payload else pricing_variant
+                _, missing_price = price_for(model, "codex", event_variant, at=ts)
                 cost_available = (
                     not missing_price
                     and usage["input_available"]
                     and usage["output_available"]
                 )
-                c = cost_of(usage, model, "codex", at=ts) if cost_available else {
+                c = cost_of(usage, model, "codex", event_variant, at=ts,
+                            channel=billing_channel) if cost_available else {
                     "input": 0.0, "cache_write": 0.0,
                     "cache_read": 0.0, "output": 0.0,
                 }
@@ -1291,12 +1707,15 @@ class CodexRuntimeAdapter:
                     "ts": ts or 0,
                     "time": time.strftime("%H:%M:%S", time.localtime(ts)) if ts else "",
                     "model": model,
+                    "pricing_variant": event_variant,
+                    "pricing_channel": billing_channel,
                     "tokens": {"input": in_tok, "output": out_tok, "reasoning": reasoning,
                                "retrieval": sum(t["output_tokens"] for t in tools),
                                "fresh_input": fresh_input_tokens, "cache": cache_tokens,
                                "cache_read": cache_read_tokens, "cache_write": cache_write_tokens,
                                "total": total},
                     "cost": round(tc, 6),
+                    "discount_usd": round(float(getattr(c, "discount_usd", 0.0)), 6),
                     "cost_breakdown": {k: round(v, 6) for k, v in c.items()},
                     "tools": tools,
                     "tool_count": len(tools),
@@ -1355,6 +1774,7 @@ class CodexRuntimeAdapter:
         source["tools_deferred"] = tools_deferred
         source["tool_catalog"] = tool_catalog
         source["tool_namespaces"] = tool_namespaces
+        source["_loaded_skills"] = _loaded_skill_names(objs, skill_names_from_value)
         wait_samples = codex_wait_samples(objs, source.get("model"))
         state = build_state(source, tot, cost, total_tokens, total_cost, series, executions, trace, semantic,
                             analyses, insights, first_ts, last_ts, idle, biggest, len(coord_execs), True,
@@ -1375,11 +1795,13 @@ class CodexRuntimeAdapter:
         if objs is None:
             objs, _corrupt, _available = self.load_rows(source.get("path") or "")
         objs = self._accounting_rows(source, tuple(objs or ()))
+        billing_channel = channel_from_provider_name(source.get("model_provider") or "openai")
         CURRENT_SESSION_CONTEXT_SAMPLES = compat["context_sample_limit"]
         add_model_daily = compat["add_model_daily"]
         add_model_summary = compat["add_model_summary"]
-        analyze_language_signals = compat["analyze_language_signals"]
-        attach_language_signals = compat["attach_language_signals"]
+        attach_provider_work_requests = compat["attach_provider_work_requests"]
+        codex_work_actions = compat["codex_work_actions"]
+        work_on = compat["work_insights_enabled"]()
         codex_live_performance_summary = compat["codex_live_performance_summary"]
         codex_performance_samples = compat["codex_performance_samples"]
         codex_tool_call_evidence = compat["codex_tool_call_evidence"]
@@ -1395,11 +1817,14 @@ class CodexRuntimeAdapter:
         usage_tokens = compat["usage_tokens"]
         model = source.get("model") or "unknown-model"
         reasoning_effort = ""
+        pricing_variant = ""
         cost = 0.0
         tokens = 0
         turns = 0
+        work_events = []
         first_ts = last_ts = None
         models = set()
+        model_events = []
         model_cost, model_tok = defaultdict(float), defaultdict(int)
         model_stats = {}
         model_daily = {}
@@ -1413,11 +1838,19 @@ class CodexRuntimeAdapter:
         terminal = False
         input_complete = True
         output_complete = True
-    
+        cache_tracker = CacheRequestTracker(
+            "codex", discount_price_list="openai", discount_channel=billing_channel,
+        )
+
+        branch = None  # the first session_meta is this rollout's own; later copies belong to a parent
         for obj in objs:
             payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+            if obj.get("type") == "session_meta" and branch is None:
+                git = payload.get("git") if isinstance(payload.get("git"), dict) else {}
+                branch = normalize_branch(git.get("branch"))
             if obj.get("type") == "turn_context":
                 model = _context_model(payload, model, source.get("model"))
+                pricing_variant = _pricing_variant(payload)
                 effort = payload.get("effort")
                 if isinstance(effort, (str, int, float)) and str(effort).strip():
                     reasoning_effort = compact_text(str(effort).strip().lower(), 20)
@@ -1439,29 +1872,36 @@ class CodexRuntimeAdapter:
             latest_context = int(usage.get("input_tokens") or 0) + int(usage.get("cache_read_input_tokens") or 0)
             context_samples.append(latest_context)
             ts = parse_iso(obj.get("timestamp", ""))
-            _, missing_price = price_for(model, "codex", at=ts)
+            event_variant = _pricing_variant(payload) if "service_tier" in payload else pricing_variant
+            cache_tracker.observe(ts, model, usage, pricing_variant=event_variant)
+            _, missing_price = price_for(model, "codex", event_variant, at=ts)
             cost_available = (
                 not missing_price
                 and usage["input_available"]
                 and usage["output_available"]
             )
-            c = sum(cost_of(usage, model, "codex", at=ts).values()) \
-                if cost_available else 0.0
+            priced = cost_of(usage, model, "codex", event_variant, at=ts,
+                             channel=billing_channel) if cost_available else None
+            c = sum(priced.values()) if priced is not None else 0.0
+            discount = float(getattr(priced, "discount_usd", 0.0))
             price_complete = price_complete and cost_available
             toks = usage_tokens(usage)
             turns += 1
             cost += c
+            if work_on:
+                work_events.append((ts or 0, c, model, reasoning_effort))
             tokens += toks
             models.add(model)
+            model_events.append((ts, model))
             model_cost[model] += c
             model_tok[model] += toks
             input_count, output_count = add_model_summary(
                 model_stats, model, usage, c,
-                cost_available=cost_available,
+                cost_available=cost_available, discount=discount,
             )
             add_model_daily(
                 model_daily, model, usage, c, ts,
-                cost_available=cost_available,
+                cost_available=cost_available, discount=discount,
             )
             input_tokens += input_count
             output_tokens += output_count
@@ -1500,8 +1940,12 @@ class CodexRuntimeAdapter:
                               input_tokens=input_complete,
                               output_tokens=output_complete,
                               cache=input_complete,
-                          ))
+                          ),
+                          cache_request=cache_tracker.facts())
         row["primary_model"] = model
+        row["latest_model"] = latest_model(model_events, model)
+        if branch:
+            row["_branch"] = branch  # Dashboard-only; see the Claude adapter.
         row["reasoning_effort"] = reasoning_effort
         row["context"] = {
             "latest": latest_context,
@@ -1512,11 +1956,78 @@ class CodexRuntimeAdapter:
         row["_context_samples"] = context_samples[-CURRENT_SESSION_CONTEXT_SAMPLES:]
         row["terminal"] = terminal
         row["live_throughput"] = codex_live_performance_summary(objs)
-        signal_rollups, signal_events = analyze_language_signals(
-            "codex", objs, default_model=source.get("model") or "unknown-model"
+        attach_provider_work_requests(
+            row, "codex", objs, default_model=source.get("model") or "unknown-model",
+            events=work_events, actions=codex_work_actions(objs) if work_on else (),
         )
-        attach_language_signals(row, signal_rollups, signal_events)
         row["_tool_evidence"] = summarize_tool_evidence(codex_tool_call_evidence(objs), source.get("tool_catalog") or [])
+        row["capabilities"] = session_capabilities(
+            row["_tool_evidence"],
+            _loaded_skill_names(objs, compat["skill_names_from_value"]),
+        )
+        model_rows = row.get("model_stats") or []
+        cache_read_tokens = sum(
+            int(item.get("cache_read_tokens") or 0) for item in model_rows
+        )
+        cache_write_tokens = sum(
+            int(item.get("cache_write_tokens") or 0) for item in model_rows
+        )
+        reasoning_tokens = sum(
+            int(item.get("reasoning_tokens") or 0) for item in model_rows
+        )
+        tool_calls = sum(
+            1 for obj in objs
+            if isinstance(obj.get("payload"), dict)
+            and obj["payload"].get("type") in (
+                "function_call", "custom_tool_call", "web_search_call",
+                "tool_search_call",
+            )
+        )
+        activity_state = (
+            "complete" if terminal
+            else "working" if time.time() - float(source.get("mtime") or 0) <= 90
+            else "incomplete"
+        )
+        row["_agent_records"] = [{
+            "id": source.get("agent_id") or _opaque_agent_id(
+                source.get("physical_trace_id")
+            ),
+            "parent_id": source.get("agent_parent_id"),
+            "session_id": source.get("agent_session_id"),
+            "runtime": "codex",
+            "client": "Codex",
+            "kind": source.get("agent_kind") or "root",
+            "depth": source.get("agent_depth"),
+            "label": source.get("agent_label") or "",
+            "role": source.get("agent_role") or None,
+            "effort": reasoning_effort or None,
+            "model": model,
+            "models": list(dict.fromkeys(
+                name for _ts, name in model_events if name
+            ))[:4],
+            "started_at": first_ts,
+            "ended_at": last_ts if terminal else None,
+            "last_activity_at": last_ts or source.get("mtime"),
+            "activity_state": activity_state,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "cache_read_tokens": cache_read_tokens,
+            "cache_write_tokens": cache_write_tokens,
+            "reasoning_tokens": reasoning_tokens,
+            "tokens": tokens,
+            "tokens_available": bool(row["availability"].get("tokens")),
+            "cost": cost,
+            "cost_available": bool(row["availability"].get("cost")),
+            "executions": turns,
+            "attempts": turns,
+            "retries": 0,
+            "failed_attempts": 0,
+            "tool_calls": tool_calls,
+            "work_time_s": (
+                sum(float(sample.get("duration_s") or 0) for sample in wait_samples)
+                if wait_samples else None
+            ),
+        }]
         return row
 
     def deletion_plan(self, source):
@@ -1555,6 +2066,12 @@ class CodexRuntimeAdapterProxy:
 
     def summarize_legacy(self, source, objs=None):
         return self._adapter().summarize_legacy(source, objs)
+
+    def export_worker_state(self):
+        return self._adapter().export_worker_state()
+
+    def import_worker_state(self, state):
+        return self._adapter().import_worker_state(state)
 
     def auto_review_evidence(self, source):
         return self._adapter().auto_review_evidence(source)

@@ -37,6 +37,8 @@ token-meter-insights-report.html
 /implementation-log.md
 /PRODUCT.md
 /specs/plans/active.md
+/specs/plans/learnings.md
+/specs/plans/learnings-archive.md
 .superpowers/*
 .agent-tools/
 
@@ -44,3 +46,6 @@ token-meter-insights-report.html
 /blog-drafts/
 assets/
 .codex-slide-review
+# Installer record of a custom Codex folder (runtime only)
+/CODEX_HOME
+/CODEX_HOME_PROBED

@@ -45,7 +45,67 @@ MENUBAR_URL="http://127.0.0.1:8722/menubar"
 DASHBOARD_URL="http://127.0.0.1:8722"
 READINESS_TIMEOUT_SECONDS="${TOKEN_METER_READINESS_TIMEOUT_SECONDS:-600}"
 
+# Long waits get visible progress: a single self-overwriting spinner line on a
+# terminal, or a plain heartbeat line every 10s when output is captured. The
+# ticker exits by itself if the installer disappears, and progress_stop (also
+# run from fail and the EXIT/INT/TERM traps) always kills it and clears its line.
+PROGRESS_TTY=0
+if [ -t 1 ]; then
+  PROGRESS_TTY=1
+fi
+PROGRESS_PID=""
+PROGRESS_STARTED=$SECONDS
+PROGRESS_WIDTH=0
+
+progress_start() {
+  local label="$1" heartbeat="$2" parent=$$
+  progress_stop
+  PROGRESS_STARTED=$SECONDS
+  PROGRESS_WIDTH=$((${#label} + 16))
+  (
+    trap - EXIT INT TERM
+    frames=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
+    frame=0
+    next_heartbeat=10
+    while kill -0 "$parent" 2>/dev/null; do
+      elapsed=$((SECONDS - PROGRESS_STARTED))
+      if ((PROGRESS_TTY)); then
+        printf '\r%s %s %ds' "${frames[frame]}" "$label" "$elapsed"
+        frame=$(((frame + 1) % ${#frames[@]}))
+        sleep 0.1
+      else
+        if ((elapsed >= next_heartbeat)); then
+          printf '%s %ds\n' "$heartbeat" "$elapsed"
+          next_heartbeat=$(((elapsed / 10 + 1) * 10))
+        fi
+        sleep 0.5
+      fi
+    done
+  ) &
+  PROGRESS_PID=$!
+}
+
+progress_stop() {
+  [[ -n "$PROGRESS_PID" ]] || return 0
+  kill "$PROGRESS_PID" 2>/dev/null || true
+  wait "$PROGRESS_PID" 2>/dev/null || true
+  PROGRESS_PID=""
+  if ((PROGRESS_TTY)); then
+    printf '\r%*s\r' "$PROGRESS_WIDTH" ''
+  fi
+}
+
+progress_done() {
+  progress_stop
+  printf '✓ %s (%ds)\n' "$1" "$((SECONDS - PROGRESS_STARTED))"
+}
+
+trap progress_stop EXIT
+trap 'progress_stop; trap - INT; kill -INT $$' INT
+trap 'progress_stop; trap - TERM; kill -TERM $$' TERM
+
 fail() {
+  progress_stop
   echo "Token Meter installation failed: $*" >&2
   exit 1
 }
@@ -187,6 +247,8 @@ else
   "$INSTALL_ROOT/scripts/install-systemd-user" server-only
 fi
 
+echo "Indexing local agent history (first run can take a few minutes)…"
+progress_start "Indexing local agent history" "Still indexing…"
 health_json=""
 readiness_deadline=$((SECONDS + READINESS_TIMEOUT_SECONDS))
 while (( SECONDS < readiness_deadline )); do
@@ -198,9 +260,11 @@ while (( SECONDS < readiness_deadline )); do
 done
 
 if [[ "$health_json" != *'"ok": true'* || "$health_json" != *'"state_ready": true'* ]]; then
+  progress_stop
   journalctl --user -u token-meter-server.service -n 30 --no-pager >&2 || true
   fail "the local server did not finish indexing within ${READINESS_TIMEOUT_SECONDS}s at $HEALTH_URL."
 fi
+progress_done "Server ready"
 
 systemctl --user is-active --quiet token-meter-server.service \
   || fail "token-meter-server.service is not running."
@@ -208,20 +272,18 @@ server_fragment="$(systemctl --user show token-meter-server.service -p FragmentP
 [[ "$server_fragment" == "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/token-meter-server.service" ]] \
   || fail "a different unit owns token-meter-server.service."
 
-printf '%s' "$health_json" | python3 -c '
-import json, os, sys
-root = os.path.realpath(sys.argv[1])
-payload = json.load(sys.stdin)
-raw_page = payload.get("page_path")
-page = os.path.realpath(raw_page) if raw_page else ""
+# /health never returns local paths; it answers whether its page lives under this runtime.
+ownership_root="$(cd "$INSTALL_ROOT" && pwd -P)"
+ownership_json="$(curl -fsS --max-time 5 --get --data-urlencode "runtime=$ownership_root" "$HEALTH_URL" 2>/dev/null || true)"
+printf '%s' "$ownership_json" | python3 -c '
+import json, sys
 try:
-    matches = bool(page) and os.path.commonpath([root, page]) == root
+    payload = json.load(sys.stdin)
 except ValueError:
-    matches = False
-if not matches:
-    raise SystemExit("Token Meter installation failed: a different server owns port 8722 "
-                     f"(page_path={page or 'unknown'}).")
-' "$INSTALL_ROOT"
+    payload = {}
+if payload.get("runtime_matches") is not True:
+    raise SystemExit("Token Meter installation failed: a different server owns port 8722.")
+'
 
 if (( BACKEND_ONLY )); then
   printf '%s\n' "backend-only" > "$INSTALL_ROOT/INSTALL_MODE"
@@ -234,15 +296,39 @@ else
   [[ "$tray_fragment" == "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/token-meter-tray.service" ]] \
     || fail "a different unit owns token-meter-tray.service."
 
-  curl -fsS --max-time 5 "$MENUBAR_URL" \
-    | python3 -c 'import json, sys; json.load(sys.stdin)' \
-    || fail "the menu bar endpoint did not return valid JSON."
+  # Index readiness does not bound the time to build the first tray payload.
+  progress_start "Checking the menu bar endpoint" "Still checking the menu bar endpoint…"
+  # /menubar needs the owner's API token. Send it only to a listener on 8722 that
+  # runs under this account (loopback ports are shared by every local account), and
+  # pass it to curl on stdin so it never appears in another account's process list.
+  if ! python3 -I - "$INSTALL_ROOT/token_meter/platforms/listener_owner.py" <<'PY'
+import importlib.util
+import sys
+spec = importlib.util.spec_from_file_location("listener_owner", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+sys.exit(0 if module.listener_owned_by_current_user("127.0.0.1", 8722) is True else 1)
+PY
+  then
+    fail "port 8722 is held by a process that does not run under this account; the API token was not sent."
+  fi
+  api_token_path="${TOKEN_METER_API_TOKEN:-$HOME/.token-meter/api-token}"
+  api_token=""
+  [[ -r "$api_token_path" ]] && api_token="$(<"$api_token_path")"
+  if ! menubar_json="$(printf 'header = "Authorization: Bearer %s"\n' "$api_token" \
+      | curl -fsS -K - --max-time "$READINESS_TIMEOUT_SECONDS" "$MENUBAR_URL" 2>/dev/null)"; then
+    fail "the menu bar endpoint did not respond within ${READINESS_TIMEOUT_SECONDS}s or returned an HTTP error."
+  fi
+  if ! printf '%s' "$menubar_json" | python3 -c 'import json, sys; json.load(sys.stdin)' 2>/dev/null; then
+    fail "the menu bar endpoint did not return valid JSON."
+  fi
+  progress_done "Menu bar endpoint ready"
   printf '%s\n' "full" > "$INSTALL_ROOT/INSTALL_MODE"
 fi
 
 echo
 echo "Token Meter installation complete."
-echo "Dashboard: $DASHBOARD_URL"
+echo "Dashboard: $DASHBOARD_URL (open it from the menu bar, or run: $INSTALL_ROOT/scripts/open-dashboard)"
 echo "Starts automatically after you log in."
 (( BACKEND_ONLY )) && echo "Backend-only installation: native companion skipped."
 echo "Runtime: $INSTALL_ROOT"

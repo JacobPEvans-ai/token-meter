@@ -1,0 +1,174 @@
+name: Tests
+
+# Runs the unit and contract suites on every supported host, so a change made
+# for one platform is checked on the others, plus the static gates from
+# specs/AGENTS.md and the native companion build.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      api_base_sha:
+        description: Exact previous commit SHA for API compatibility comparison
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  unit:
+    name: Unit tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        # Two workers per hosted-runner core (Linux and Windows have 4,
+        # macOS arm64 has 3).
+        include:
+          - os: ubuntu-latest
+            jobs: 8
+          - os: macos-latest
+            jobs: 6
+          - os: windows-latest
+            jobs: 8
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      # Pull-request checkouts are detached; installer tests clone this
+      # repository and expect a local main branch, as a developer clone has.
+      - name: Name the checked-out commit main
+        run: git switch --quiet -C main
+
+      # Compare generated source contracts, so refreshing a PR's saved fixture
+      # cannot approve a break, and later removals of optional additions fail.
+      - name: Prepare API compatibility base
+        if: runner.os == 'Linux'
+        env:
+          API_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || inputs.api_base_sha }}
+        run: |
+          base_sha=$(python -B - <<'PY'
+          import os
+          from pathlib import Path
+          from tests.contracts.api_v1_compat import previous_ref
+          print(previous_ref(Path.cwd(), os.environ['API_BASE_SHA']))
+          PY
+          )
+          echo "API compatibility base: $API_BASE_SHA -> $base_sha"
+          git worktree add --detach "$RUNNER_TEMP/token-meter-api-base" "$base_sha"
+          echo "TOKEN_METER_API_BASE=$RUNNER_TEMP/token-meter-api-base" >> "$GITHUB_ENV"
+
+      # Most of the suite's wall time is spent waiting on installer and git
+      # subprocesses, so it runs more workers than cores.
+      - name: Run the test suite
+        if: runner.os != 'Windows'
+        run: python scripts/run-tests -j ${{ matrix.jobs }}
+
+      # The full suite is not yet Windows-clean (SQLite handles held across
+      # temp-dir cleanup, mktime range limits). Run every module that is, so
+      # a regression in them still fails here.
+      - name: Run the Windows-clean test modules
+        if: runner.os == 'Windows'
+        run: >-
+          python scripts/run-tests -j ${{ matrix.jobs }}
+          tests.contracts.test_agent_workflow tests.contracts.test_architecture_guards
+          tests.contracts.test_compat tests.contracts.test_contracts tests.contracts.test_design_system
+          tests.contracts.test_kiro_extension_budget tests.contracts.test_model_pricing
+          tests.contracts.test_local_api_schema tests.contracts.test_api_v1_compat
+          tests.contracts.test_path_cache tests.contracts.test_platform_services
+          tests.contracts.test_public_projections tests.contracts.test_quota_privacy
+          tests.contracts.test_quota_registry tests.contracts.test_runtime_catalog
+          tests.contracts.test_runtime_manifest tests.contracts.test_runtime_registry
+          tests.contracts.test_telemetry_mapping tests.contracts.test_windows_packaging
+          tests.domain.test_aggregates tests.domain.test_compare tests.domain.test_matched_pace_parity
+          tests.domain.test_timing_tools_insights tests.domain.test_usage
+          tests.integration.test_application_composition tests.integration.test_discovery_performance
+          tests.integration.test_model_pricing_compat
+          tests.integration.test_runtime_dispatch_characterization
+          tests.integration.test_session_selection
+          tests.runtimes.test_claude_adapter tests.runtimes.test_codex_adapter
+          tests.runtimes.test_kiro_adapter tests.runtimes.test_pi_adapter
+          tests.test_claude_cost_correctness tests.test_codex_model_identity
+          tests.test_current_model_catalog tests.test_goals tests.test_installer_modes tests.test_linux_update
+          tests.test_mcp_queries tests.test_mcp_server tests.test_menubar_settings
+          tests.test_resource_hygiene
+
+      - name: Remove temporary API compatibility base
+        if: always() && runner.os == 'Linux'
+        run: |
+          if [ -f "$RUNNER_TEMP/token-meter-api-base/.git" ]; then
+            git worktree remove --force "$RUNNER_TEMP/token-meter-api-base"
+          fi
+
+  static:
+    name: Static checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Compile Python
+        run: |
+          PYTHONPYCACHEPREFIX="$RUNNER_TEMP/pycache" python3 -m py_compile \
+            meter.py token_meter_mcp.py $(find token_meter -type f -name '*.py' -print)
+
+      - name: Parse the dashboard JavaScript
+        run: |
+          scripts/check-page
+
+      - name: Check shell syntax
+        run: |
+          for script in scripts/*; do
+            if head -n 1 "$script" | grep -q bash; then
+              bash -n "$script"
+            fi
+          done
+
+      - name: Reject whitespace errors
+        if: github.event_name == 'pull_request'
+        run: |
+          git fetch --no-tags --depth=1 origin "${{ github.base_ref }}"
+          git diff --check FETCH_HEAD HEAD
+
+  native:
+    name: macOS companion build
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Compile the menu-bar companion
+        run: swiftc -parse-as-library menubar/*.swift -o "$RUNNER_TEMP/token-meter-menubar"
+
+      # The smoke check reads the live /menubar payload, as it does after install.
+      - name: Start the local server
+        run: |
+          python3 .github/scripts/write_sample_trace.py
+          nohup python3 meter.py > "$RUNNER_TEMP/meter.log" 2>&1 &
+          for _ in $(seq 1 120); do
+            # /menubar needs the owner's API token, which the server creates at startup.
+            [ -f ~/.token-meter/api-token ] && printf 'header = "Authorization: Bearer %s"\n' "$(cat ~/.token-meter/api-token)" \
+              | curl -fsS -K - --max-time 3 http://127.0.0.1:8722/menubar >/dev/null 2>&1 && exit 0
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/meter.log"
+          exit 1
+
+      - name: Run the smoke check
+        run: TOKEN_METER_MENUBAR_SMOKE=1 "$RUNNER_TEMP/token-meter-menubar"

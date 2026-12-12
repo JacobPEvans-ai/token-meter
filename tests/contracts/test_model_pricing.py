@@ -3,11 +3,19 @@ from datetime import datetime, timezone
 
 from token_meter.contracts import EvidenceBasis, ModelRef, PriceQuery
 from token_meter.models.catalog import (
+    BUILTIN_MODEL_PRICE_HISTORY,
+    BUILTIN_PRICE_SOURCES,
+    BUILTIN_PRICE_TABLES,
+    CLAUDE_CONTEXT_WINDOWS,
+    GEMINI_4_ARGON_PRICE_UPDATE_AT,
+    GEMINI_4_CARBON_PRICE_UPDATE_AT,
+    GEMINI_FLASH_PRICE_UPDATE_AT,
     GPT_56_PRICE_UPDATE_AT,
     GPT_56_SOL_PRICE_UPDATE_AT,
     canonical_model_provider,
 )
-from token_meter.models.pricing import quote_for
+from token_meter.models.pricing import long_context_multipliers, quote_for
+from token_meter.models.tiers import model_tier
 
 
 class ModelPricingBoundaryTests(unittest.TestCase):
@@ -41,6 +49,66 @@ class ModelPricingBoundaryTests(unittest.TestCase):
                 self.assertEqual(quote.cache_write_per_million, 12.50)
                 self.assertEqual(quote.cache_read_per_million, 0.25)
                 self.assertEqual(quote.matched_rule, model_id)
+
+    def test_fable_and_mythos_5_2_use_their_published_prices(self):
+        for model_id in ("claude-fable-5-2", "claude-mythos-5-2"):
+            with self.subTest(model_id=model_id):
+                quote = quote_for(PriceQuery(ModelRef("anthropic", model_id)))
+
+                self.assertTrue(quote.available)
+                self.assertEqual(quote.input_per_million, 8.0)
+                self.assertEqual(quote.output_per_million, 40.0)
+                self.assertEqual(quote.cache_write_per_million, 10.0)
+                self.assertEqual(quote.cache_read_per_million, 0.20)
+                self.assertEqual(quote.matched_rule, model_id)
+                self.assertEqual(model_tier(model_id), "frontier")
+
+        # The models overview lists Fable 5.2's window; Mythos 5.2's is unpublished, so it stays unknown.
+        self.assertEqual(CLAUDE_CONTEXT_WINDOWS["claude-fable-5-2"], 1_000_000)
+        self.assertNotIn("claude-mythos-5-2", CLAUDE_CONTEXT_WINDOWS)
+
+    def test_gpt_6_2_uses_published_openai_rates_and_tiers(self):
+        # developers.openai.com/api/docs/pricing, read 2026-11-20.
+        cases = {
+            "gpt-6.2-astra": (8.0, 40.0, 10.0, 0.40, "frontier"),
+            "gpt-6.2-sol": (2.0, 10.0, 2.50, 0.10, "mid_range"),
+        }
+        for model_id, (inp, out, write, read, tier) in cases.items():
+            with self.subTest(model_id=model_id):
+                quote = quote_for(PriceQuery(ModelRef("openai", model_id)))
+
+                self.assertTrue(quote.available)
+                self.assertEqual(quote.input_per_million, inp)
+                self.assertEqual(quote.output_per_million, out)
+                self.assertEqual(quote.cache_write_per_million, write)
+                self.assertEqual(quote.cache_read_per_million, read)
+                self.assertEqual(quote.matched_rule, model_id)
+                self.assertEqual(model_tier(model_id), tier)
+
+    def test_gemini_tiers_follow_google_model_positioning(self):
+        # Google model descriptions, reviewed 2026-11-24 (Hydrogen 2026-12-03):
+        # Gemini 4 Carbon, Argon, and Neon and the Pro models are frontier,
+        # Gemini 4 Hydrogen and Flash are mid-range, Flash-Lite is efficient.
+        cases = {
+            "gemini-4-carbon": "frontier",
+            "gemini-4-argon": "frontier",
+            "gemini-4-neon": "frontier",
+            "gemini-3.1-pro-preview": "frontier",
+            "gemini-2.5-pro": "frontier",
+            "gemini-4-hydrogen": "mid_range",
+            "gemini-3.8-flash": "mid_range",
+            "gemini-3.7-flash": "mid_range",
+            "gemini-3-flash-preview": "mid_range",
+            "gemini-2.5-flash": "mid_range",
+            "gemini-3.5-flash-lite": "efficient",
+            "gemini-2.5-flash-lite": "efficient",
+        }
+        for model_id, tier in cases.items():
+            with self.subTest(model_id=model_id):
+                self.assertEqual(model_tier(model_id), tier)
+        for model_id in ("gemini-3.9-flash", "gemini-4-hydrogenish", "gemini-4-neonish"):
+            with self.subTest(model_id=model_id):
+                self.assertIsNone(model_tier(model_id))
 
     def test_unknown_provider_is_explicitly_unavailable_without_cross_fallback(self):
         unknown_provider = quote_for(PriceQuery(ModelRef("unknown", "gpt-5.6")))
@@ -188,6 +256,154 @@ class ModelPricingBoundaryTests(unittest.TestCase):
                 ))
                 self.assertFalse(unknown.available)
                 self.assertIsNone(unknown.matched_rule)
+
+
+    def test_gemini_rates_match_the_published_google_page(self):
+        expected = {
+            "gemini-4-argon": (2.0, 0.10, 0.0, 10.0),
+            "gemini-4-neon": (3.0, 0.15, 0.0, 15.0),
+            "gemini-4-carbon": (2.0, 0.10, 0.0, 10.0),
+            "gemini-3.1-pro": (2.0, 0.20, 0.0, 12.0),
+            "gemini-3.1-pro-preview": (2.0, 0.20, 0.0, 12.0),
+            "gemini-2.5-pro": (1.25, 0.125, 0.0, 10.0),
+            "gemini-3.8-flash": (0.75, 0.075, 0.0, 3.75),
+            "gemini-3.6-flash": (0.75, 0.075, 0.0, 3.75),
+            "gemini-3.7-flash": (0.75, 0.075, 0.0, 3.75),
+            "gemini-3-flash": (0.50, 0.05, 0.0, 3.0),
+            "gemini-3-flash-preview": (0.50, 0.05, 0.0, 3.0),
+            "gemini-3.5-flash-lite": (0.30, 0.03, 0.0, 2.50),
+            "gemini-3.1-flash-lite": (0.25, 0.025, 0.0, 1.50),
+            "gemini-2.5-flash": (0.30, 0.03, 0.0, 2.50),
+            "gemini-2.5-flash-lite": (0.10, 0.01, 0.0, 0.40),
+        }
+        checked_on = datetime(2026, 10, 22, tzinfo=timezone.utc)
+        for model_id, rates in expected.items():
+            with self.subTest(model_id=model_id):
+                quote = quote_for(PriceQuery(ModelRef("google", model_id), checked_on))
+                self.assertEqual(quote.matched_rule, model_id)
+                self.assertEqual(
+                    (
+                        quote.input_per_million,
+                        quote.cache_read_per_million,
+                        quote.cache_write_per_million,
+                        quote.output_per_million,
+                    ),
+                    rates,
+                )
+        self.assertIn("google", {source["provider"] for source in BUILTIN_PRICE_SOURCES})
+
+    def test_gemini_4_neon_uses_one_undated_rate_without_long_context_premium(self):
+        # aistudio.google.com/docs/pricing (ai.google.dev redirect), read 2026-11-24:
+        # Standard $3.00 input, $15.00 output incl. thinking, $0.15 implicit cache.
+        model = ModelRef("google", "gemini-4-neon")
+        for observed_at in (
+            datetime(2026, 11, 24, tzinfo=timezone.utc),
+            datetime.fromtimestamp(GEMINI_4_ARGON_PRICE_UPDATE_AT, timezone.utc),
+        ):
+            with self.subTest(observed_at=observed_at):
+                quote = quote_for(PriceQuery(model, observed_at))
+                self.assertTrue(quote.available)
+                self.assertEqual(quote.matched_rule, "gemini-4-neon")
+                self.assertEqual(
+                    (quote.input_per_million, quote.cache_read_per_million,
+                     quote.cache_write_per_million, quote.output_per_million),
+                    (3.0, 0.15, 0.0, 15.0),
+                )
+                self.assertEqual(long_context_multipliers(quote, 900_000), (1.0, 1.0))
+        self.assertNotIn("gemini-4-neon", BUILTIN_MODEL_PRICE_HISTORY["google"])
+        for model_id in ("gemini-4-neonish", "gemini-4-hydrogenish"):
+            with self.subTest(model_id=model_id):
+                self.assertFalse(quote_for(PriceQuery(ModelRef("google", model_id))).available)
+
+    def test_gemini_4_hydrogen_uses_one_undated_rate_without_long_context_premium(self):
+        # aistudio.google.com/docs/pricing (ai.google.dev redirect), read 2026-12-03:
+        # Standard $1.50 input, $7.50 output incl. thinking, $0.075 implicit cache.
+        model = ModelRef("google", "gemini-4-hydrogen")
+        for observed_at in (
+            datetime(2026, 11, 12, tzinfo=timezone.utc),
+            datetime(2026, 12, 3, tzinfo=timezone.utc),
+            datetime.fromtimestamp(GEMINI_FLASH_PRICE_UPDATE_AT, timezone.utc),
+        ):
+            with self.subTest(observed_at=observed_at):
+                quote = quote_for(PriceQuery(model, observed_at))
+                self.assertTrue(quote.available)
+                self.assertEqual(quote.matched_rule, "gemini-4-hydrogen")
+                self.assertEqual(
+                    (quote.input_per_million, quote.cache_read_per_million,
+                     quote.cache_write_per_million, quote.output_per_million),
+                    (1.50, 0.075, 0.0, 7.50),
+                )
+                self.assertEqual(long_context_multipliers(quote, 900_000), (1.0, 1.0))
+        self.assertNotIn("gemini-4-hydrogen", BUILTIN_MODEL_PRICE_HISTORY["google"])
+
+    def test_undated_base_table_holds_each_scheduled_models_latest_price(self):
+        for provider_id, models in BUILTIN_MODEL_PRICE_HISTORY.items():
+            for model_id, periods in models.items():
+                with self.subTest(provider_id=provider_id, model_id=model_id):
+                    self.assertEqual(BUILTIN_PRICE_TABLES[provider_id][model_id], periods[-1][1])
+
+    def test_gemini_price_history_switches_at_the_published_boundaries(self):
+        for model_id, boundary_at, old_rates, new_rates in (
+            ("gemini-4-argon", GEMINI_4_ARGON_PRICE_UPDATE_AT,
+             (2.0, 0.10, 10.0), (4.0, 0.20, 20.0)),
+            ("gemini-4-carbon", GEMINI_4_CARBON_PRICE_UPDATE_AT,
+             (2.0, 0.10, 10.0), (4.0, 0.20, 20.0)),
+            ("gemini-3.8-flash", GEMINI_FLASH_PRICE_UPDATE_AT,
+             (0.75, 0.075, 3.75), (1.50, 0.15, 7.50)),
+            ("gemini-3.6-flash", GEMINI_FLASH_PRICE_UPDATE_AT,
+             (0.75, 0.075, 3.75), (1.50, 0.15, 7.50)),
+            ("gemini-3.7-flash", GEMINI_FLASH_PRICE_UPDATE_AT,
+             (0.75, 0.075, 3.75), (1.50, 0.15, 7.50)),
+        ):
+            with self.subTest(model_id=model_id):
+                model = ModelRef("google", model_id)
+                before = datetime.fromtimestamp(boundary_at - 1, timezone.utc)
+                boundary = datetime.fromtimestamp(boundary_at, timezone.utc)
+                for observed_at, rates in ((before, old_rates), (boundary, new_rates)):
+                    quote = quote_for(PriceQuery(model, observed_at))
+                    self.assertEqual(
+                        (
+                            quote.input_per_million,
+                            quote.cache_read_per_million,
+                            quote.output_per_million,
+                        ),
+                        rates,
+                    )
+
+    def test_gemini_lite_uses_its_own_rule_and_unlisted_models_are_unavailable(self):
+        lite = quote_for(PriceQuery(ModelRef("google", "gemini-2.5-flash-lite")))
+        self.assertEqual(lite.matched_rule, "gemini-2.5-flash-lite")
+        self.assertEqual(lite.input_per_million, 0.10)
+
+        for model_id in ("gemini-3.9-flash", "gemini-1.5-pro", "gemini-3.1-pro-ish"):
+            with self.subTest(model_id=model_id):
+                quote = quote_for(PriceQuery(ModelRef("google", model_id)))
+                self.assertFalse(quote.available)
+                self.assertIsNone(quote.matched_rule)
+
+        cross_provider = quote_for(PriceQuery(ModelRef("anthropic", "gemini-2.5-pro")))
+        self.assertFalse(cross_provider.available)
+
+
+    def test_gemini_pro_long_context_multipliers_start_above_200k_prompt_tokens(self):
+        for model_id in ("gemini-2.5-pro", "gemini-3.1-pro", "gemini-3.1-pro-preview"):
+            with self.subTest(model_id=model_id):
+                quote = quote_for(PriceQuery(ModelRef("google", model_id)))
+                self.assertEqual(long_context_multipliers(quote, 200_000), (1.0, 1.0))
+                self.assertEqual(long_context_multipliers(quote, 200_001), (2.0, 1.5))
+
+        for model in (
+            ModelRef("google", "gemini-3.8-flash"),
+            ModelRef("google", "gemini-4-argon"),
+            ModelRef("google", "gemini-4-carbon"),
+            ModelRef("google", "gemini-4-neon"),
+            ModelRef("google", "gemini-unknown-pro"),
+            ModelRef("anthropic", "claude-sonnet-5"),
+            ModelRef("openai", "gpt-5.6"),
+        ):
+            with self.subTest(model=model):
+                quote = quote_for(PriceQuery(model))
+                self.assertEqual(long_context_multipliers(quote, 900_000), (1.0, 1.0))
 
 
 if __name__ == "__main__":

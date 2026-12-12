@@ -22,6 +22,25 @@ try {
     }
 } catch { }
 
+# Windows PowerShell 5.1 turns a native command's stderr into a terminating
+# error under ErrorActionPreference=Stop, even when it is redirected, so git
+# probes that may legitimately fail (detached HEAD, no upstream) run here and
+# reach the matching Fail-Update status instead of aborting the helper.
+function Get-GitText([string[]]$Arguments) {
+    $PreviousPreference = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $Output = @(& $Git.Source @Arguments 2>$null)
+        $ExitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $PreviousPreference
+    }
+    if ($ExitCode -ne 0) {
+        return ""
+    }
+    return (($Output | ForEach-Object { [string]$_ }) -join [Environment]::NewLine).Trim()
+}
+
 function Write-UpdateStatus(
     [string]$Phase,
     [string]$ErrorCode,
@@ -67,7 +86,20 @@ function Write-UpdateStatus(
         (($Record | ConvertTo-Json -Depth 3) + [Environment]::NewLine),
         [System.Text.UTF8Encoding]::new($false)
     )
-    Move-Item -LiteralPath $Temporary -Destination $StatusPath -Force
+    # The server reads this file while an update runs, and Windows refuses to
+    # replace a file another process has open, so retry briefly.
+    for ($Attempt = 1; ; $Attempt++) {
+        try {
+            Move-Item -LiteralPath $Temporary -Destination $StatusPath -Force
+            break
+        } catch {
+            if ($Attempt -ge 50) {
+                Remove-Item -LiteralPath $Temporary -Force -ErrorAction SilentlyContinue
+                throw
+            }
+            Start-Sleep -Milliseconds 100
+        }
+    }
 }
 
 function Fail-Update([string]$Code) {
@@ -83,21 +115,38 @@ $script:PreviousRevision = if ($PreviousStatus.ContainsKey("previous_revision"))
 } else {
     ""
 }
+# Any stop not handled below must still leave a final phase; otherwise the
+# dashboard keeps showing the last in-progress phase as "Updating".
+trap {
+    try {
+        Write-UpdateStatus "failed" "update_interrupted" $script:CurrentRevision $script:LatestRevision $script:PreviousRevision
+    } catch { }
+    exit 1
+}
 
 if (-not (Test-Path -LiteralPath (Join-Path $SourceRoot ".git") -PathType Container) -or
     -not (Test-Path -LiteralPath (Join-Path $SourceRoot "scripts\install-windows.ps1") -PathType Leaf)) {
     Fail-Update "source_unavailable"
 }
-$Git = Get-Command git.exe -CommandType Application -ErrorAction SilentlyContinue
+# The helper inherits the server's working directory, the runtime folder that
+# the installer must rename. Windows cannot rename a folder a live process is
+# working in, so move this process out of it first.
+Set-Location -LiteralPath $SourceRoot
+[Environment]::CurrentDirectory = $SourceRoot
+# A detached helper has no one to answer a credential prompt.
+$env:GIT_TERMINAL_PROMPT = "0"
+$env:GCM_INTERACTIVE = "never"
+$Git = Get-Command git.exe -CommandType Application -ErrorAction SilentlyContinue |
+    Select-Object -First 1
 if (-not $Git) {
     Fail-Update "git_unavailable"
 }
 
-$Upstream = (& $Git.Source -C $SourceRoot rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2>$null | Out-String).Trim()
+$Upstream = (Get-GitText @("-C", $SourceRoot, "rev-parse", "--abbrev-ref", "--symbolic-full-name", '@{upstream}'))
 if ($LASTEXITCODE -ne 0 -or $Upstream -notlike "*/*") {
     Fail-Update "upstream_unavailable"
 }
-$Branch = (& $Git.Source -C $SourceRoot rev-parse --abbrev-ref HEAD 2>$null | Out-String).Trim()
+$Branch = (Get-GitText @("-C", $SourceRoot, "rev-parse", "--abbrev-ref", "HEAD"))
 if ($Branch -ne "main" -or $Upstream.Substring($Upstream.LastIndexOf('/') + 1) -ne "main") {
     Fail-Update "unsupported_update_branch"
 }
@@ -106,20 +155,20 @@ if ($RetryRevision -and $RetryRevision -notmatch '^[0-9a-fA-F]{7,40}$') {
 }
 $Remote = $Upstream.Substring(0, $Upstream.IndexOf('/'))
 Write-UpdateStatus "fetching" "" $script:CurrentRevision $script:LatestRevision $script:PreviousRevision
-& $Git.Source -C $SourceRoot fetch --quiet --prune --no-tags $Remote
+$null = Get-GitText @("-C", $SourceRoot, "fetch", "--quiet", "--prune", "--no-tags", $Remote)
 if ($LASTEXITCODE -ne 0) {
     Fail-Update "fetch_failed"
 }
 
-$script:CurrentRevision = (& $Git.Source -C $SourceRoot rev-parse HEAD 2>$null | Out-String).Trim()
-$script:LatestRevision = (& $Git.Source -C $SourceRoot rev-parse '@{upstream}' 2>$null | Out-String).Trim()
+$script:CurrentRevision = (Get-GitText @("-C", $SourceRoot, "rev-parse", "HEAD"))
+$script:LatestRevision = (Get-GitText @("-C", $SourceRoot, "rev-parse", '@{upstream}'))
 if (-not $script:PreviousRevision) {
     $script:PreviousRevision = $script:CurrentRevision
 }
 if (-not $script:CurrentRevision -or -not $script:LatestRevision) {
     Fail-Update "inspect_failed"
 }
-$Dirty = (& $Git.Source -C $SourceRoot status --porcelain 2>$null | Out-String).Trim()
+$Dirty = (Get-GitText @("-C", $SourceRoot, "status", "--porcelain"))
 if ($Dirty) {
     Fail-Update "dirty_checkout"
 }
@@ -130,11 +179,11 @@ if ($script:CurrentRevision -eq $script:LatestRevision -and
 }
 
 if ($script:CurrentRevision -ne $script:LatestRevision) {
-    & $Git.Source -C $SourceRoot merge --ff-only '@{upstream}'
+    $null = Get-GitText @("-C", $SourceRoot, "merge", "--ff-only", '@{upstream}')
     if ($LASTEXITCODE -ne 0) {
         Fail-Update "diverged_checkout"
     }
-    $script:CurrentRevision = (& $Git.Source -C $SourceRoot rev-parse HEAD 2>$null | Out-String).Trim()
+    $script:CurrentRevision = (Get-GitText @("-C", $SourceRoot, "rev-parse", "HEAD"))
 }
 Write-UpdateStatus "installing" "" $script:CurrentRevision $script:LatestRevision $script:PreviousRevision
 try {

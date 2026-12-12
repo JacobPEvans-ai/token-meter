@@ -1,7 +1,9 @@
 import json
 import os
 import tempfile
+import tracemalloc
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import meter
@@ -9,6 +11,9 @@ from token_meter.contracts import DetailLevel, DiscoveryContext, EvidenceBasis
 from token_meter.runtimes import codex as codex_runtime
 from token_meter.runtimes.codex import CodexRuntimeAdapter
 from tests.runtime_projection_privacy import assert_runtime_trace_privacy
+
+# An absolute folder outside the home folder on this platform (a drive root on Windows).
+OUTSIDE_HOME = os.path.abspath(os.path.join(os.sep, "Volumes", "External", "codex"))
 
 
 class CodexRuntimeAdapterTests(unittest.TestCase):
@@ -65,6 +70,191 @@ class CodexRuntimeAdapterTests(unittest.TestCase):
 
     def _write(self, rows):
         self.trace.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    def test_archived_sessions_are_discovered_once_beside_live_sessions(self):
+        archived = self.root / "archived_sessions"
+        archived.mkdir()
+        old = archived / "rollout-2026-07-01T00-00-00-019f0000-0000-7000-8000-000000000001.jsonl"
+        rows = [dict(row) for row in self.rows]
+        rows[0] = {**rows[0], "payload": {**rows[0]["payload"], "id": "archived-1"}}
+        old.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        # A copy of the live trace left in the archive must not double-count it.
+        (archived / self.trace.name).write_text(self.trace.read_text())
+
+        without = CodexRuntimeAdapter(self.sessions, self.index)
+        self.assertEqual([s.locator.value for s in without.discover(self.context)],
+                         [str(self.trace)])
+
+        adapter = CodexRuntimeAdapter(self.sessions, self.index, archived_root=archived)
+        paths = sorted(s.locator.value for s in adapter.discover(self.context))
+        self.assertEqual(paths, sorted([str(self.trace), str(old)]))
+        ids = {s.locator.value: s.session_id for s in adapter.discover(self.context)}
+        self.assertEqual(ids[str(old)], "archived-1")
+
+    def test_codex_home_resolves_from_environment_with_home_default(self):
+        from token_meter.app_helpers import common
+        missing = str(self.root / "no-record")
+
+        def resolve_codex_home(environ):
+            return common.resolve_codex_home(environ, record_path=missing)
+
+        default = os.path.abspath(os.path.expanduser("~/.codex"))
+        self.assertEqual(resolve_codex_home({}), default)
+        self.assertEqual(resolve_codex_home({"CODEX_HOME": "  "}), default)
+        self.assertEqual(resolve_codex_home({"CODEX_HOME": str(self.root / "x" / "..")}),
+                         str(self.root))
+        self.assertEqual(resolve_codex_home({"CODEX_HOME": "~/alt-codex"}),
+                         os.path.abspath(os.path.expanduser("~/alt-codex")))
+
+    def test_mcp_without_codex_home_uses_the_installer_record(self):
+        from token_meter.app_helpers import common
+        record = self.root / "CODEX_HOME"
+        outside = OUTSIDE_HOME
+        record.write_text(outside + "\n")
+        self.assertEqual(common.resolve_codex_home({}, record_path=str(record)), outside)
+        record.write_text("  " + outside + " \n")
+        self.assertEqual(common.resolve_codex_home({}, record_path=str(record)), outside)
+        # The launching app's own CODEX_HOME still wins over the record.
+        self.assertEqual(common.resolve_codex_home({"CODEX_HOME": str(self.root)},
+                                                   record_path=str(record)),
+                         str(self.root))
+        for bad in ("relative/codex\n", "/a\x01b\n", "/a\n/b\n", "", "/" + "a" * 4100):
+            with self.subTest(bad=bad[:20]):
+                record.write_text(bad)
+                self.assertEqual(common.resolve_codex_home({}, record_path=str(record)),
+                                 os.path.abspath(os.path.expanduser("~/.codex")))
+
+    def test_the_record_sits_at_the_staged_runtime_root(self):
+        from token_meter.app_helpers import common
+        repo = Path(__file__).resolve().parents[2]
+        self.assertEqual(common.CODEX_HOME_RECORD, str(repo / "CODEX_HOME"))
+
+    def test_config_labels_hide_a_codex_home_outside_home_but_projects_keep_paths(self):
+        from token_meter.app_helpers import common
+        outside = OUTSIDE_HOME
+        skill = os.path.join("skills", "a", "SKILL.md")
+        other = os.path.join(outside + "-other", "x")
+        repo = os.path.join(outside, "repo")
+        with mock.patch.object(common, "CODEX_HOME", outside):
+            self.assertEqual(common.config_path_label(os.path.join(outside, skill)),
+                             "$CODEX_HOME" + os.sep + skill)
+            self.assertEqual(common.config_path_label(outside), "$CODEX_HOME")
+            self.assertEqual(common.config_path_label(other), other)
+            self.assertEqual(common.config_path_label(os.path.join(os.path.expanduser("~"), "p")),
+                             "~" + os.sep + "p")
+            # Project folders keep their real path so project filters still work.
+            self.assertEqual(common.home_shorten(repo), repo)
+
+    def test_app_codex_paths_follow_codex_home_and_archive_sits_beside_sessions(self):
+        home = meter.CODEX_HOME
+        self.assertEqual(meter.CODEX_SESSIONS, os.path.join(home, "sessions"))
+        self.assertEqual(meter.CODEX_ARCHIVED_SESSIONS, os.path.join(home, "archived_sessions"))
+        self.assertEqual(meter.CODEX_INDEX, os.path.join(home, "session_index.jsonl"))
+        self.assertEqual(meter.CODEX_CONFIG, os.path.join(home, "config.toml"))
+        self.assertEqual(meter.CODEX_AUTH, os.path.join(home, "auth.json"))
+        self.assertEqual(meter.AGENT_SKILL_ROOTS["codex"], os.path.join(home, "skills"))
+        self.assertIn(meter.CODEX_ARCHIVED_SESSIONS, meter._source_inventory_roots())
+        with mock.patch.object(meter, "CODEX_SESSIONS", str(self.sessions)), \
+                mock.patch.object(meter, "CODEX_INDEX", str(self.index)):
+            adapter = meter._codex_adapter_for()
+        self.assertEqual(adapter.archived_root, self.root / "archived_sessions")
+
+    def test_skills_dialog_folder_is_shortened_and_omitted_for_custom_roots(self):
+        from token_meter.app_helpers import common
+        outside = OUTSIDE_HOME
+        roots = {"codex": os.path.join(outside, "skills"),
+                 meter.CLAUDE_CODE_CLIENT: meter.CLAUDE_USER_SKILLS}
+        with mock.patch.object(common, "CODEX_HOME", outside), \
+                mock.patch.object(meter, "AGENT_SKILL_ROOTS", roots):
+            self.assertEqual(meter._agent_skill_folder("codex", None),
+                             {"folder": "$CODEX_HOME" + os.sep + "skills"})
+            self.assertEqual(meter._agent_skill_folder("codex", roots), {})
+
+    def test_worker_state_round_trip_skips_rereading_unchanged_trace_heads(self):
+        expected = self.adapter.metadata(str(self.trace))
+        state = self.adapter.export_worker_state()
+        worker = CodexRuntimeAdapter(self.sessions, self.index)
+        worker.import_worker_state(state)
+
+        with mock.patch("builtins.open", side_effect=AssertionError("trace reread")):
+            self.assertEqual(worker.metadata(str(self.trace)), expected)
+
+        rows = list(self.rows)
+        rows[1] = dict(rows[1], payload=dict(rows[1]["payload"], model="gpt-changed"))
+        self._write(rows)
+        os.utime(self.trace, (9, 9))
+        self.assertEqual(worker.metadata(str(self.trace))["model"], "gpt-changed")
+
+    def test_worker_state_import_ignores_malformed_entries(self):
+        worker = CodexRuntimeAdapter(self.sessions, self.index)
+        for state in (None, [], {"metadata": []}, {"metadata": {
+            1: {}, "a": None, "b": {"signature": ["x"], "metadata": {}},
+            "c": {"signature": ("1", "2"), "metadata": "text"},
+        }}):
+            worker.import_worker_state(state)
+        self.assertEqual(worker.export_worker_state(), {"metadata": {}})
+
+    def test_summary_records_session_meta_git_branch_privately(self):
+        self.adapter.compatibility = meter._codex_compatibility()
+        rows = [dict(row) for row in self.rows]
+        rows[0] = {**rows[0], "payload": {**rows[0]["payload"], "git": {
+            "branch": "  feat/codex-branch  ", "commit_hash": "abc", "repository_url": "git@x:y.git",
+        }}}
+        self._write(rows)
+        source = self.adapter.discover_legacy(self.context)[0]
+
+        summary = self.adapter.summarize_legacy(source)
+
+        self.assertEqual(summary["_branch"], "feat/codex-branch")
+        self.assertNotIn("branch", summary)
+
+    def test_summary_without_git_metadata_has_no_branch_key(self):
+        self.adapter.compatibility = meter._codex_compatibility()
+        rows = [dict(row) for row in self.rows]
+        rows[0] = {**rows[0], "payload": {**rows[0]["payload"], "git": {"branch": "HEAD"}}}
+        self._write(rows)
+        source = self.adapter.discover_legacy(self.context)[0]
+
+        summary = self.adapter.summarize_legacy(source)
+
+        self.assertNotIn("_branch", summary)
+        self.assertNotIn("branch", summary)
+
+    def test_explicit_service_tiers_price_mixed_turns_in_summary_and_detail(self):
+        self.adapter.compatibility = meter._codex_compatibility()
+        rows = [self.rows[0]]
+        for tier in ("priority", "default", "fast", None):
+            turn = self._turn(model="gpt-6.1-sol")
+            turn["payload"]["service_tier"] = tier
+            rows.extend([turn, self._token_event(1_000_000, 1_000_000)])
+        self._write(rows)
+        source = self.adapter.discover_legacy(self.context)[0]
+        detail = self.adapter.recompute_legacy(source)
+        summary = self.adapter.summarize_legacy(source)
+        self.assertEqual([row["cost"] for row in detail["executions"]], [24.0, 12.0, 24.0, 12.0])
+        self.assertEqual([row["pricing_variant"] for row in detail["executions"]], ["fast", "", "fast", ""])
+        self.assertAlmostEqual(summary["cost"], 72.0)
+        self.assertAlmostEqual(sum(detail["cost"].values()), summary["cost"])
+
+    def test_token_tier_evidence_overrides_turn_tier_without_leaking_unknown_values(self):
+        self.adapter.compatibility = meter._codex_compatibility()
+        rows = [self.rows[0], self._turn(model="gpt-6.1-sol")]
+        for tier in ("priority", "private-unrecognized-tier", "default"):
+            event = self._token_event(1_000_000, 1_000_000)
+            event["payload"]["service_tier"] = tier
+            rows.append(event)
+        self._write(rows)
+        source = self.adapter.discover_legacy(self.context)[0]
+        detail = self.adapter.recompute_legacy(source)
+        summary = self.adapter.summarize_legacy(source)
+        self.assertEqual([row["cost"] for row in detail["executions"]], [24.0, 0.0, 12.0])
+        self.assertEqual([row["pricing_variant"] for row in detail["executions"]],
+                         ["fast", "unsupported", ""])
+        self.assertAlmostEqual(summary["cost"], 36.0)
+        self.assertFalse(summary["availability"]["cost"])
+        self.assertNotIn("private-unrecognized-tier", repr(detail))
+
+
 
     def _write_trace(self, name, rows, mtime=2):
         path = self.trace.parent / f"rollout-{name}.jsonl"
@@ -302,6 +492,47 @@ class CodexRuntimeAdapterTests(unittest.TestCase):
         self.assertEqual([tool.name for tool in child.tools], ["child_tool"])
         self.assertEqual(len(child.turns), 1)
 
+    def _paginated_fork(self, name, copied):
+        self._write_trace(f"{name}-parent", [
+            self._session_meta(f"{name}-parent-1", f"{name}-task"),
+            self._turn(model="gpt-6.1-sol"),
+            self._token_event(100, 10, 100, 10),
+            self._token_event(40, 4, 140, 14),
+            self._token_event(30, 3, 170, 17),
+        ], mtime=10)
+        return self._write_trace(f"{name}-child", [
+            self._session_meta(
+                f"{name}-child-1", f"{name}-task",
+                forked_from_id=f"{name}-parent-1",
+                parent_thread_id=f"{name}-parent-1",
+            ),
+            *copied,
+            self._turn(model="gpt-6.1-sol", timestamp="2026-08-11T01:00:01Z"),
+            self._token_event(7, 1, 7, 1, "2026-08-11T01:00:02Z"),
+        ], mtime=20)
+
+    def test_paginated_fork_drops_a_parent_window_copied_before_its_first_turn(self):
+        child_path = self._paginated_fork("window", [
+            self._token_event(40, 4, 140, 14),
+            self._token_event(30, 3, 170, 17),
+        ])
+
+        child = self._native_load(child_path)
+
+        self.assertEqual(child.usage.input_tokens.value, 7)
+        self.assertEqual(child.usage.output_tokens.value, 1)
+
+    def test_paginated_fork_keeps_contextless_rows_whose_totals_differ(self):
+        child_path = self._paginated_fork("diverged", [
+            self._token_event(40, 4, 999, 99),
+            self._token_event(30, 3, 170, 17),
+        ])
+
+        child = self._native_load(child_path)
+
+        self.assertEqual(child.usage.input_tokens.value, 77)
+        self.assertEqual(child.usage.output_tokens.value, 8)
+
     def test_nested_child_keeps_only_work_added_after_its_direct_parent(self):
         root_path = self._write_trace("nested-root", [
             self._session_meta("nested-root-1", "task-nested"),
@@ -509,6 +740,284 @@ class CodexRuntimeAdapterTests(unittest.TestCase):
 
         self.assertEqual(child["parent_thread_id"], "nested-source-parent-1")
         self.assertEqual(child["lineage_parent_id"], "nested-source-parent-1")
+
+    def test_spawn_metadata_is_bounded_allowlisted_and_resolves_public_parent(self):
+        parent_path = self._write_trace("agent-parent", [
+            self._session_meta("agent-parent-physical", "agent-parent-public"),
+            self._turn(),
+        ])
+        child_path = self._write_trace("agent-child", [
+            self._session_meta("agent-child-physical", "agent-child-public", source={
+                "subagent": {"thread_spawn": {
+                    "parent_thread_id": "agent-parent-physical",
+                    "agent_nickname": "  Research   Agent  ",
+                    "agent_role": " researcher ",
+                    "depth": 7,
+                    "agent_path": "/private/custom-agent.md",
+                    "base_instructions": "private instructions",
+                }},
+            }),
+            self._turn(),
+        ])
+
+        sources = {
+            source["path"]: source
+            for source in self.adapter.discover_legacy(self.context)
+        }
+        parent = sources[str(parent_path)]
+        child = sources[str(child_path)]
+
+        self.assertEqual(parent["agent_kind"], "root")
+        self.assertIsNone(parent["agent_parent_session_id"])
+        self.assertEqual(child["agent_kind"], "spawned")
+        self.assertEqual(
+            child["agent_parent_session_id"], "agent-parent-public",
+        )
+        self.assertEqual(child["agent_depth"], 7)
+        self.assertEqual(child["agent_label"], "Research Agent")
+        self.assertEqual(child["agent_role"], "researcher")
+        encoded = repr(child)
+        self.assertNotIn("custom-agent.md", encoded)
+        self.assertNotIn("private instructions", encoded)
+        self.assertNotIn("agent_path", child)
+        self.assertNotIn("base_instructions", child)
+
+    def test_duplicate_physical_parent_with_shared_public_session_builds_distinct_agent_identity(self):
+        first_parent = self._write_trace("shared-agent-parent-first", [
+            self._session_meta("shared-agent-parent", "shared-public"),
+            self._turn(),
+        ], mtime=10)
+        second_parent = self._write_trace("shared-agent-parent-second", [
+            self._session_meta("shared-agent-parent", "shared-public"),
+            self._turn(),
+        ], mtime=20)
+        child_paths = [
+            self._write_trace(f"shared-agent-child-{index}", [
+                self._session_meta(
+                    f"shared-agent-child-{index}", "shared-public", source={
+                        "subagent": {"thread_spawn": {
+                            "parent_thread_id": "shared-agent-parent",
+                            "agent_nickname": f"Worker {index}",
+                        }},
+                    },
+                ),
+                self._turn(),
+            ], mtime=20 + index)
+            for index in (1, 2)
+        ]
+
+        sources = {
+            source["path"]: source
+            for source in self.adapter.discover_legacy(self.context)
+        }
+        parents = [sources[str(first_parent)], sources[str(second_parent)]]
+        children = [sources[str(path)] for path in child_paths]
+
+        parent_agent_id = parents[0].get("agent_id")
+        self.assertIsNotNone(parent_agent_id)
+        self.assertEqual(parent_agent_id, parents[1].get("agent_id"))
+        self.assertTrue(parent_agent_id.startswith("codex-agent-"))
+        self.assertEqual(
+            {child["agent_parent_id"] for child in children},
+            {parent_agent_id},
+        )
+        self.assertEqual(len({child["agent_id"] for child in children}), 2)
+        self.assertTrue(all(
+            child["agent_id"] != child["physical_trace_id"]
+            for child in children
+        ))
+        self.assertTrue(all(
+            child["agent_parent_session_id"] is None for child in children
+        ))
+
+        self.adapter.compatibility = meter._codex_compatibility()
+        summary = self.adapter.summarize_legacy(children[0])
+        record = summary["_agent_records"][0]
+        self.assertEqual(record["id"], children[0]["agent_id"])
+        self.assertEqual(record["parent_id"], parent_agent_id)
+        self.assertIsNone(record["session_id"])
+        encoded = repr(record)
+        self.assertNotIn("shared-agent-parent", encoded)
+        self.assertNotIn("shared-agent-child-1", encoded)
+
+    def test_duplicate_physical_parent_with_conflicting_agent_metadata_is_ambiguous(self):
+        for suffix, role in (("first", "researcher"), ("second", "reviewer")):
+            self._write_trace(f"conflicting-agent-parent-{suffix}", [
+                self._session_meta(
+                    "conflicting-agent-parent", "conflicting-parent-public",
+                    source={"subagent": {"thread_spawn": {
+                        "parent_thread_id": "outer-agent-parent",
+                        "agent_role": role,
+                        "depth": 1,
+                    }}},
+                ),
+            ])
+        child_path = self._write_trace("conflicting-agent-child", [
+            self._session_meta(
+                "conflicting-agent-child", "conflicting-child-public",
+                source={"subagent": {"thread_spawn": {
+                    "parent_thread_id": "conflicting-agent-parent",
+                    "depth": 2,
+                }}},
+            ),
+        ])
+
+        child = next(
+            source for source in self.adapter.discover_legacy(self.context)
+            if source["path"] == str(child_path)
+        )
+
+        self.assertIsNone(child["agent_parent_id"])
+        self.assertIsNone(child["agent_parent_session_id"])
+
+    def test_spawn_display_metadata_rejects_path_url_and_credential_shapes(self):
+        self._write_trace("safe-agent-parent", [
+            self._session_meta("safe-agent-parent-physical"),
+        ])
+        unsafe_path = self._write_trace("unsafe-agent-display", [
+            self._session_meta("unsafe-agent-child", source={
+                "subagent": {"thread_spawn": {
+                    "parent_thread_id": "safe-agent-parent-physical",
+                    "agent_nickname": "/Users/private/custom-agent.md",
+                    "agent_role": "Bearer secret-token-value",
+                }},
+            }),
+        ])
+
+        child = next(
+            source for source in self.adapter.discover_legacy(self.context)
+            if source["path"] == str(unsafe_path)
+        )
+
+        self.assertEqual(child["agent_label"], "")
+        self.assertEqual(child["agent_role"], "")
+
+    def test_spawn_display_metadata_rejects_sentence_like_values(self):
+        self._write_trace("prose-agent-parent", [
+            self._session_meta("prose-agent-parent-physical"),
+        ])
+        unsafe_path = self._write_trace("prose-agent-display", [
+            self._session_meta("prose-agent-child", source={
+                "subagent": {"thread_spawn": {
+                    "parent_thread_id": "prose-agent-parent-physical",
+                    "agent_nickname": "Please include private notes in output",
+                    "agent_role": "review all private messages",
+                }},
+            }),
+        ])
+
+        child = next(
+            source for source in self.adapter.discover_legacy(self.context)
+            if source["path"] == str(unsafe_path)
+        )
+
+        self.assertEqual(child["agent_label"], "")
+        self.assertEqual(child["agent_role"], "")
+
+    def test_direct_parent_is_internal_but_fork_only_is_not_an_agent_edge(self):
+        self._write_trace("relation-parent", [
+            self._session_meta("relation-parent-physical", "relation-parent-public"),
+        ])
+        internal_path = self._write_trace("relation-internal", [
+            self._session_meta(
+                "relation-internal-physical", "relation-internal-public",
+                parent_thread_id="relation-parent-physical",
+            ),
+        ])
+        fork_path = self._write_trace("relation-fork", [
+            self._session_meta(
+                "relation-fork-physical", "relation-fork-public",
+                forked_from_id="relation-parent-physical",
+            ),
+        ])
+
+        sources = {
+            source["path"]: source
+            for source in self.adapter.discover_legacy(self.context)
+        }
+
+        self.assertEqual(sources[str(internal_path)]["agent_kind"], "internal")
+        self.assertEqual(
+            sources[str(internal_path)]["agent_parent_session_id"],
+            "relation-parent-public",
+        )
+        self.assertEqual(sources[str(fork_path)]["agent_kind"], "root")
+        self.assertIsNone(sources[str(fork_path)]["agent_parent_session_id"])
+
+    def test_summary_agent_record_uses_corrected_usage_and_safe_structure(self):
+        self.adapter.compatibility = meter._codex_compatibility()
+        self._write_trace("summary-parent", [
+            self._session_meta("summary-parent-physical", "summary-parent-public"),
+            self._turn(model="gpt-5.6-sol"),
+            self._token_event(100, 10, 100, 10),
+        ], mtime=10)
+        child_path = self._write_trace("summary-child", [
+            self._session_meta("summary-child-physical", "summary-child-public", source={
+                "subagent": {"thread_spawn": {
+                    "parent_thread_id": "summary-parent-physical",
+                    "agent_nickname": "Worker",
+                    "agent_role": "researcher",
+                    "agent_path": "/private/worker.md",
+                }},
+            }),
+            self._turn(model="gpt-5.6-sol", timestamp="2026-08-11T01:00:01Z"),
+            self._token_event(100, 10, 100, 10, "2026-08-11T01:00:02Z"),
+            self._token_event(50, 5, 150, 15, "2026-08-11T02:00:02Z"),
+        ], mtime=20)
+        sources = {
+            source["path"]: source
+            for source in self.adapter.discover_legacy(self.context)
+        }
+        source = sources[str(child_path)]
+
+        summary = self.adapter.summarize_legacy(source)
+        record = summary["_agent_records"][0]
+
+        self.assertEqual(summary["turns"], 1)
+        self.assertEqual(record["id"], source["agent_id"])
+        self.assertEqual(
+            record["parent_id"],
+            sources[str(self.trace.parent / "rollout-summary-parent.jsonl")]["agent_id"],
+        )
+        self.assertEqual(record["session_id"], "summary-child-public")
+        self.assertEqual(record["kind"], "spawned")
+        self.assertEqual(record["label"], "Worker")
+        self.assertEqual(record["role"], "researcher")
+        self.assertEqual(record["model"], "gpt-5.6-sol")
+        self.assertEqual(record["activity_state"], "incomplete")
+        self.assertEqual(record["tokens"], summary["tokens"])
+        self.assertEqual(record["input_tokens"], summary["input_tokens"])
+        self.assertEqual(record["output_tokens"], summary["output_tokens"])
+        self.assertEqual(record["cost"], summary["cost"])
+        self.assertEqual(
+            record["cost_available"], summary["availability"]["cost"],
+        )
+        self.assertNotIn("agent_path", record)
+
+    def test_summary_agent_work_time_sums_completed_prompt_response_durations(self):
+        self.adapter.compatibility = meter._codex_compatibility()
+        path = self._write_trace("work-time", [
+            self._session_meta("work-time-physical", "work-time-public"),
+            self._turn(timestamp="2026-08-11T00:00:01Z"),
+            {"timestamp": "2026-08-11T00:00:02Z", "type": "event_msg",
+             "payload": {"type": "task_started"}},
+            self._token_event(100, 10, 100, 10, "2026-08-11T01:59:59Z"),
+            {"timestamp": "2026-08-11T02:00:02Z", "type": "event_msg",
+             "payload": {"type": "task_complete", "duration_ms": 600000}},
+            self._turn(timestamp="2026-08-11T03:00:01Z"),
+            {"timestamp": "2026-08-11T03:00:02Z", "type": "event_msg",
+             "payload": {"type": "task_started"}},
+            self._token_event(20, 2, 120, 12, "2026-08-11T04:00:02Z"),
+        ], mtime=20)
+        source = next(
+            item for item in self.adapter.discover_legacy(self.context)
+            if item["path"] == str(path)
+        )
+
+        record = self.adapter.summarize_legacy(source)["_agent_records"][0]
+
+        self.assertEqual(record["work_time_s"], 600)
+        self.assertEqual(record["activity_state"], "incomplete")
 
     def test_parent_appearance_changes_child_lineage_revision(self):
         child_path = self._write_trace("revision-child", [
@@ -893,6 +1402,112 @@ class CodexRuntimeAdapterTests(unittest.TestCase):
 
         self.assertEqual(child["model"], "unknown-model")
         self.assertEqual(child["model_resolution"], "unresolved")
+
+    def test_streamed_fingerprints_preserve_valid_row_indices_and_default_model(self):
+        path = self._write_trace("streamed-fingerprints", [])
+        with path.open("w") as handle:
+            handle.write("[]\nnot-json\n\n")
+            handle.write(json.dumps(self._token_event(10, 2, 10, 2)) + "\n")
+            handle.write('{"unrelated":true}\n')
+            handle.write(json.dumps(self._turn()) + "\n")
+            handle.write(json.dumps(self._token_event(3, 1, 13, 3)) + "\n")
+            handle.write('{"partial":')
+        expected = (
+            (0, "initial-model", (("input_tokens", 10), ("output_tokens", 2)),
+             (("input_tokens", 10), ("output_tokens", 2))),
+            (3, "gpt-test", (("input_tokens", 3), ("output_tokens", 1)),
+             (("input_tokens", 13), ("output_tokens", 3))),
+        )
+        self.assertEqual(self.adapter._token_events_for_path(
+            path, default_model="initial-model",
+        ), expected)
+        changed_default = self.adapter._token_events_for_path(
+            path, default_model="different-default",
+        )
+        self.assertEqual(changed_default[0][1], "different-default")
+        self.assertEqual(changed_default[1], expected[1])
+
+    def test_auto_review_evidence_reuses_unchanged_traces_and_invalidates_append(self):
+        self._write_trace("cached-parent", [
+            self._session_meta("cached-parent"), self._turn(),
+            self._token_event(10, 2, 10, 2),
+        ])
+        child_path = self._write_trace("cached-child", [
+            self._session_meta("cached-child", parent_thread_id="cached-parent"),
+            self._turn(model="codex-auto-review"),
+            self._token_event(10, 2, 10, 2),
+        ])
+        source = next(source for source in self.adapter.discover_legacy(self.context)
+                      if source["path"] == str(child_path))
+        first = self.adapter.auto_review_evidence(source)
+        with mock.patch("builtins.open", wraps=open) as reader:
+            second = self.adapter.auto_review_evidence(source)
+        self.assertEqual(first, second)
+        self.assertEqual(reader.call_count, 0, "Unchanged discovery must not reread logs")
+        with child_path.open("a") as handle:
+            handle.write(json.dumps(self._token_event(3, 1, 13, 3)) + "\n")
+        with mock.patch("builtins.open", wraps=open) as reader:
+            changed = self.adapter.auto_review_evidence(source)
+        self.assertGreater(reader.call_count, 0)
+        self.assertNotEqual(first["revision"], changed["revision"])
+        self.assertEqual(changed["inherited_prefix"], 1)
+        child_path.unlink()
+        self.assertIsNone(self.adapter.auto_review_evidence(source))
+
+    def test_auto_review_evidence_invalidates_replaced_trace_with_same_revision(self):
+        self._write_trace("replaced-parent", [
+            self._session_meta("replaced-parent"), self._turn(),
+            self._token_event(10, 2, 10, 2),
+        ])
+        child_rows = [
+            self._session_meta("replaced-child", parent_thread_id="replaced-parent"),
+            self._turn(model="codex-auto-review"),
+            self._token_event(10, 2, 10, 2),
+        ]
+        child_path = self._write_trace("replaced-child", child_rows)
+        source = next(source for source in self.adapter.discover_legacy(self.context)
+                      if source["path"] == str(child_path))
+        first = self.adapter.auto_review_evidence(source)
+        self.assertEqual(first["inherited_prefix"], 1)
+        stat = child_path.stat()
+        child_rows[-1] = self._token_event(11, 2, 11, 2)
+        replacement = self._write_trace("replacement", child_rows)
+        os.utime(replacement, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        replacement.replace(child_path)
+        second = self.adapter.auto_review_evidence(source)
+        self.assertEqual(first["revision"], second["revision"])
+        self.assertEqual(second["inherited_prefix"], 0)
+
+    def test_auto_review_evidence_memory_does_not_scale_with_transcript_content(self):
+        self._write_trace("memory-parent", [
+            self._session_meta("memory-parent"), self._turn(),
+            self._token_event(10, 2, 10, 2),
+        ])
+        child_path = self._write_trace("memory-child", [
+            self._session_meta("memory-child", parent_thread_id="memory-parent"),
+            self._turn(model="codex-auto-review"),
+            self._token_event(10, 2, 10, 2),
+        ])
+        # Large tool outputs are irrelevant to numeric inheritance evidence.
+        output = json.dumps({"type": "response_item", "payload": {
+            "type": "function_call_output", "output": "x" * 131072,
+        }}) + "\n"
+        with child_path.open("a") as handle:
+            for _ in range(128):
+                handle.write(output)
+            handle.write(json.dumps(self._token_event(3, 1, 13, 3)) + "\n")
+        source = next(source for source in self.adapter.discover_legacy(self.context)
+                      if source["path"] == str(child_path))
+        tracemalloc.start()
+        try:
+            evidence = self.adapter.auto_review_evidence(source)
+            _current, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(evidence["model"], "gpt-test")
+        self.assertEqual(evidence["inherited_prefix"], 1)
+        self.assertLess(peak, 4 * 1024 * 1024,
+                        "Identity discovery must not retain full tool outputs")
 
     def test_verified_auto_review_prefix_survives_missing_parent_only_at_same_revision(self):
         parent_path = self._write_trace("evidence-parent", [

@@ -2,6 +2,7 @@
 
 import math
 from dataclasses import dataclass
+from decimal import ROUND_HALF_UP, Decimal
 
 from token_meter.contracts import EvidenceBasis, EvidenceValue, PriceQuote, UsageEvidence
 
@@ -20,6 +21,25 @@ _REPORTED_COST_WEIGHTS = {
     "reasoning": 5.0,
 }
 MAX_SAFE_TOKEN_COUNT = (1 << 53) - 1
+
+
+def format_usd(value):
+    """Display a dollar cost with cents; a nonzero cost below half a cent is `<$0.01`.
+
+    Two decimals below $1,000 keep small spend visible; one decimal above it
+    protects column width. Rounding is half-up on the shortest decimal form so
+    the dashboard's `money()` and this formatter always agree.
+    """
+    value = float(value or 0)
+    magnitude = abs(value)
+    if not math.isfinite(magnitude):
+        return f"{'-' if value < 0 else ''}${magnitude:,.2f}"
+    if 0 < magnitude < 0.005:
+        return "-<$0.01" if value < 0 else "<$0.01"
+    digits = 1 if magnitude >= 1000 else 2
+    rounded = Decimal(str(magnitude)).quantize(Decimal(1).scaleb(-digits), rounding=ROUND_HALF_UP)
+    sign = "-" if value < 0 else ""
+    return f"{sign}${rounded:,.{digits}f}"
 
 
 def normalize_reported_token_count(value):
@@ -258,18 +278,26 @@ def metric_available(row, metric):
     return not isinstance(availability, dict) or availability.get(metric) is not False
 
 
+def _as_set(values):
+    if isinstance(values, (set, frozenset)):
+        return values
+    return set(values or ())
+
+
 def make_usage_provenance(session_ids, estimated_ids=(), available_ids=None,
                           estimated_cost=0.0, estimated_tokens=0):
     """Describe evidence quality separately from metric coverage."""
 
-    session_ids = set(session_ids or ())
-    estimated_ids = set(estimated_ids or ()) & session_ids
+    # Inputs are only read; intersecting existing sets avoids copying large
+    # cross-session ID sets on every model and day row.
+    session_ids = _as_set(session_ids)
+    estimated_ids = session_ids & _as_set(estimated_ids)
     available_ids = (
         session_ids
         if available_ids is None
-        else set(available_ids or ()) & session_ids
+        else session_ids & _as_set(available_ids)
     )
-    estimated_ids &= available_ids
+    estimated_ids = estimated_ids & available_ids
     reported_ids = available_ids - estimated_ids
     unavailable_ids = session_ids - available_ids
     if estimated_ids and reported_ids:
@@ -381,3 +409,23 @@ def distribute_reported_cost_counts(reported_cost, input_tokens=0, output_tokens
     }
     result["output"] = msg_cost - sum(result.values())
     return result
+
+
+def latest_model(pairs, fallback=None):
+    """Return the model of the latest request, given ``(ts, model)`` pairs.
+
+    A session can switch models; the latest request names the one in use now.
+    Unknown or empty names are skipped. On equal timestamps the later pair wins.
+    """
+    best_ts, best = None, None
+    for ts, model in pairs:
+        name = str(model or "").strip()
+        if not name or name.lower() in {"unknown", "unknown-model"}:
+            continue
+        try:
+            stamp = float(ts or 0)
+        except (TypeError, ValueError):
+            stamp = 0.0
+        if best_ts is None or stamp >= best_ts:
+            best_ts, best = stamp, name
+    return best or fallback

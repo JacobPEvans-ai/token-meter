@@ -2,6 +2,8 @@ import json
 import copy
 import unittest
 
+from token_meter.mcp.schema import METRICS
+
 
 def synthetic_source_and_state(secret="SENTINEL-PRIVATE", session_id="session-1"):
     source = {
@@ -335,7 +337,92 @@ class MCPTraceProjectionTests(unittest.TestCase):
         self.assertEqual(len(selected["events"]), 1)
 
 
+    def test_estimated_runtimes_omit_unavailable_tokens(self):
+        from token_meter.mcp.projections import standardized_trace_projection
+
+        for provider in ("cursor", "opencode"):
+            with self.subTest(provider=provider):
+                source, state = synthetic_source_and_state()
+                source["provider"] = state["provider"] = provider
+                state["source"]["provider"] = provider
+                state["source"]["token_estimate"] = True
+                state["availability"]["tokens"] = False
+                state["total_tokens"] = 0
+                state["executions"][0]["availability"] = {"tokens": False}
+
+                result = standardized_trace_projection(
+                    source, state, sections=("session", "executions", "coverage"),
+                )
+
+                self.assertNotIn("total_tokens", result["session"])
+                self.assertNotIn("tokens", result["session"]["estimated_fields"])
+                self.assertNotIn("tokens", result["coverage"]["estimated_fields"])
+                self.assertEqual(result["executions"][0]["tokens"], {})
+
+    def test_estimated_runtimes_mark_available_tokens_as_estimated(self):
+        from token_meter.mcp.projections import standardized_trace_projection
+
+        for provider in ("cursor", "opencode"):
+            with self.subTest(provider=provider):
+                source, state = synthetic_source_and_state()
+                source["provider"] = state["provider"] = provider
+                state["source"]["provider"] = provider
+                state["source"]["token_estimate"] = True
+
+                result = standardized_trace_projection(
+                    source, state, sections=("session", "coverage"),
+                )
+
+                self.assertEqual(result["session"]["total_tokens"], 170)
+                self.assertIn("tokens", result["session"]["estimated_fields"])
+                self.assertIn("tokens", result["coverage"]["estimated_fields"])
+
+
 class MCPQueryServiceTests(unittest.TestCase):
+    def test_root_with_live_child_run_is_current_like_the_dashboard(self):
+        from token_meter.mcp.service import MCPQueryService
+
+        now = 1_787_254_200.0
+        sources = [
+            {"id": "ses_root", "provider": "opencode", "client": "opencode",
+             "project": "/repo", "mtime": now - 40 * 60},
+            {"id": "ses_child", "provider": "opencode", "client": "opencode",
+             "project": "/repo", "mtime": now - 30,
+             "agent_parent_id": "ses_root", "agent_root_id": "ses_root"},
+            {"id": "ses_idle", "provider": "opencode", "client": "opencode",
+             "project": "/repo", "mtime": now - 40 * 60},
+            {"id": "ses_old_child", "provider": "opencode", "client": "opencode",
+             "project": "/repo", "mtime": now - 30 * 60,
+             "agent_parent_id": "ses_idle", "agent_root_id": "ses_idle"},
+        ]
+        service = MCPQueryService(
+            sources=lambda: list(sources),
+            find_session=lambda session_id, rows: next(
+                (row for row in rows if row["id"] == session_id), None,
+            ),
+            summary=lambda source: {"terminal": False, "cost": 1.0,
+                                    "availability": {"cost": True}},
+            state=lambda source: None,
+            revision=lambda source: (source["id"],),
+            project_key=lambda value: str(value or "").lower(),
+            runtime_descriptors=lambda: (),
+            now=lambda: now,
+        )
+
+        result = service.sessions(scope="all")
+        states = {row["id"]: row["state"] for row in result["sessions"]}
+        # The child keeps its own activity state; its root is current too.
+        self.assertEqual(states, {
+            "ses_root": "current", "ses_child": "current",
+            "ses_idle": "historical", "ses_old_child": "historical",
+        })
+        current = service.sessions(scope="all", state="current")
+        self.assertEqual(
+            sorted(row["id"] for row in current["sessions"]),
+            ["ses_child", "ses_root"],
+        )
+        self.assertNotIn("agent_root_id", json.dumps(result))
+
     def test_sessions_returns_paginated_content_free_inventory(self):
         service = synthetic_query_service()
 
@@ -456,6 +543,27 @@ class MCPQueryServiceTests(unittest.TestCase):
             "covered": 0,
             "unavailable": 2,
         })
+
+    def test_discount_amount_is_projected_beside_discounted_cost(self):
+        service = synthetic_query_service()
+        for state in service.states.values():
+            state["executions"][0]["discount_usd"] = 0.05
+
+        trace = service.trace(
+            session_id="session-1", sections=("executions",), limit=20,
+        )
+        stats = service.stats(metrics=("cost_usd", "discount_usd"), limit=20)
+
+        self.assertAlmostEqual(trace["executions"][0]["discount_usd"], 0.05)
+        self.assertAlmostEqual(stats["totals"]["discount_usd"], 0.10)
+        self.assertIn("after any configured discount", METRICS["cost_usd"]["description"])
+
+        for state in service.states.values():
+            state["availability"]["cost"] = False
+        hidden = service.trace(
+            session_id="session-1", sections=("executions",), limit=20,
+        )
+        self.assertNotIn("discount_usd", hidden["executions"][0])
 
     def test_stats_time_window_filters_executions_inside_matching_sessions(self):
         service = synthetic_query_service()

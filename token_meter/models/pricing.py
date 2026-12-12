@@ -9,9 +9,16 @@ from token_meter.contracts import EvidenceBasis, PriceQuote
 from .catalog import (
     BUILTIN_MODEL_PRICE_HISTORY,
     BUILTIN_PRICE_TABLES,
+    CURSOR_EFFORT_SUFFIX_RE,
+    CURSOR_MAX_MODE_MULTIPLIERS,
+    CURSOR_UNPRICED_VARIANTS,
     CURSOR_VARIANT_MODEL_IDS,
+    GEMINI_PRO_LONG_CONTEXT_MULTIPLIERS,
+    GEMINI_PRO_LONG_CONTEXT_RULES,
+    GEMINI_PRO_LONG_CONTEXT_TOKENS,
     MODEL_PRICE_FIELDS,
     MODEL_PROVIDER_IDS,
+    OPENAI_FAST_MODEL_IDS,
 )
 
 
@@ -129,6 +136,12 @@ def _model_alias_candidates(model_id, provider_id=None):
             alias = native_id[len(prefix):]
             if alias and alias not in candidates:
                 candidates.append(alias)
+    if provider == "cursor":
+        # Cursor appends reasoning effort to model ids; effort does not change rates.
+        for candidate in tuple(candidates):
+            stripped = CURSOR_EFFORT_SUFFIX_RE.sub("", candidate)
+            if stripped and stripped not in candidates:
+                candidates.append(stripped)
     return candidates
 
 
@@ -158,6 +171,19 @@ def matching_price(model_id, table, provider_id=None):
     return None, None
 
 
+def long_context_multipliers(quote, prompt_tokens):
+    """Return (input, output) multipliers for one request's prompt size."""
+
+    if (
+        getattr(quote, "available", False)
+        and quote.model.provider_id == "google"
+        and quote.matched_rule in GEMINI_PRO_LONG_CONTEXT_RULES
+        and int(prompt_tokens or 0) > GEMINI_PRO_LONG_CONTEXT_TOKENS
+    ):
+        return GEMINI_PRO_LONG_CONTEXT_MULTIPLIERS
+    return 1.0, 1.0
+
+
 def quote_for(query, effective_table=None):
     """Return an exact provider-scoped quote; never search another provider."""
 
@@ -169,6 +195,16 @@ def quote_for(query, effective_table=None):
         if effective_table is None else effective_table
     )
     model_id = query.model.model_id
+    multiplier = 1.0
+    if provider_id == "openai":
+        if query.model.variant in ("fast", "priority"):
+            rule, _prices = matching_price(model_id, table, provider_id)
+            if rule in OPENAI_FAST_MODEL_IDS:
+                model_id = rule + "-fast"
+            elif rule not in tuple(model + "-fast" for model in OPENAI_FAST_MODEL_IDS):
+                return PriceQuote.unavailable(query.model)
+        elif query.model.variant not in (None, "standard", "default", "auto"):
+            return PriceQuote.unavailable(query.model)
     if provider_id == "cursor":
         for cursor_model_id in CURSOR_VARIANT_MODEL_IDS:
             if model_alias_matches(model_id, provider_id, cursor_model_id):
@@ -176,6 +212,12 @@ def quote_for(query, effective_table=None):
                     cursor_model_id, query.model.variant or "",
                 )
                 break
+        else:
+            if query.model.variant in CURSOR_UNPRICED_VARIANTS:
+                rule, _prices = matching_price(model_id, table, provider_id)
+                multiplier = CURSOR_MAX_MODE_MULTIPLIERS.get(rule, {}).get(query.model.variant)
+                if multiplier is None:
+                    return PriceQuote.unavailable(query.model)
     matched_rule, prices = matching_price(model_id, table, provider_id)
     if prices is None:
         return PriceQuote.unavailable(query.model)
@@ -183,10 +225,10 @@ def quote_for(query, effective_table=None):
         return PriceQuote.unavailable(query.model)
     return PriceQuote(
         model=query.model,
-        input_per_million=float(prices["input"]),
-        output_per_million=float(prices["output"]),
-        cache_read_per_million=float(prices["cache_read"]),
-        cache_write_per_million=float(prices["cache_write"]),
+        input_per_million=float(prices["input"]) * multiplier,
+        output_per_million=float(prices["output"]) * multiplier,
+        cache_read_per_million=float(prices["cache_read"]) * multiplier,
+        cache_write_per_million=float(prices["cache_write"]) * multiplier,
         basis=EvidenceBasis.ESTIMATED,
         matched_rule=matched_rule,
     )

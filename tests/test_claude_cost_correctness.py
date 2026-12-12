@@ -26,6 +26,7 @@ from token_meter.mcp.projections import standardized_trace_projection
 from token_meter.mcp.schema import METRICS
 from token_meter.projections import projection_bundle
 from token_meter.runtimes.claude import ClaudeRuntimeAdapter, _normalized_usage
+from tests.dashboard_page import DASHBOARD_PAGE
 
 
 def claude_usage(
@@ -59,7 +60,77 @@ def assistant(message_id, usage, timestamp="2026-09-07T00:00:00.000Z"):
     }
 
 
+def user_prompt(timestamp):
+    return {
+        "type": "user",
+        "timestamp": timestamp,
+        "message": {"content": [{"type": "text", "text": "private prompt"}]},
+    }
+
+
+def turn_duration(duration_ms, timestamp):
+    return {
+        "type": "system",
+        "subtype": "turn_duration",
+        "timestamp": timestamp,
+        "durationMs": duration_ms,
+    }
+
+
 class ClaudeCostCalculationTests(unittest.TestCase):
+    def test_sonnet_5_5_us_inference_uses_published_multiplier(self):
+        usage = claude_usage(
+            input_tokens=1_000_000,
+            output_tokens=1_000_000,
+            cache_read=1_000_000,
+            cache_write_5m=1_000_000,
+            cache_write_1h=1_000_000,
+            inference_geo="us",
+        )
+        self.assertTrue(meter.claude_billing_supported(usage, "claude-sonnet-5-5"))
+        cost = meter.cost_of(usage, "claude-sonnet-5-5", "claude")
+        for component, value in {
+            "input": 2.2,
+            "cache_write": 7.15,
+            "cache_read": 0.22,
+            "output": 11.0,
+            "server_tools": 0.0,
+        }.items():
+            self.assertAlmostEqual(cost[component], value)
+
+    def test_haiku_5_5_uses_published_rate_cards_split_at_100k_prompt(self):
+        price, unavailable = meter.price_for("claude-haiku-5-5", "claude")
+        self.assertFalse(unavailable)
+        self.assertEqual(price, {
+            "input": 0.10, "output": 0.50, "cache_write": 0.125, "cache_read": 0.01,
+        })
+        cases = (
+            (50_000, {
+                "input": 0.005, "cache_write": 0.001625,
+                "cache_read": 0.0004, "output": 0.5,
+            }),
+            (50_001, {
+                "input": 0.0250005, "cache_write": 0.008125,
+                "cache_read": 0.002, "output": 2.5,
+            }),
+        )
+        for input_tokens, expected in cases:
+            with self.subTest(prompt_tokens=input_tokens + 50_000):
+                usage = claude_usage(
+                    input_tokens=input_tokens,
+                    output_tokens=1_000_000,
+                    cache_read=40_000,
+                    cache_write_5m=5_000,
+                    cache_write_1h=5_000,
+                    inference_geo="global",
+                )
+                self.assertTrue(
+                    meter.claude_billing_supported(usage, "claude-haiku-5-5")
+                )
+                cost = meter.cost_of(usage, "claude-haiku-5-5", "claude")
+                for component, value in expected.items():
+                    self.assertAlmostEqual(cost[component], value)
+
     def test_opus_5_5_fast_us_pricing_uses_published_multipliers(self):
         cost = meter.cost_of(
             claude_usage(
@@ -84,6 +155,48 @@ class ClaudeCostCalculationTests(unittest.TestCase):
         }
         for component, value in expected.items():
             self.assertAlmostEqual(cost[component], value)
+
+    def test_fable_and_mythos_5_2_fast_us_pricing_uses_published_multipliers(self):
+        # Fast $16/$80 (2x), then US-only inference 1.1x; 1h writes are 2x input.
+        expected = {
+            "input": 17.6,
+            "cache_write": 57.2,
+            "cache_read": 0.44,
+            "output": 88.0,
+            "server_tools": 0.0,
+        }
+        for model in ("claude-fable-5-2", "claude-mythos-5-2"):
+            with self.subTest(model=model):
+                cost = meter.cost_of(
+                    claude_usage(
+                        input_tokens=1_000_000,
+                        output_tokens=1_000_000,
+                        cache_read=1_000_000,
+                        cache_write_5m=1_000_000,
+                        cache_write_1h=1_000_000,
+                        speed="fast",
+                        inference_geo="us",
+                    ),
+                    model,
+                    "claude",
+                )
+                for component, value in expected.items():
+                    self.assertAlmostEqual(cost[component], value)
+
+    def test_fable_5_2_standard_pricing_and_dated_snapshot(self):
+        usage = claude_usage(
+            input_tokens=1_000_000,
+            output_tokens=1_000_000,
+            cache_read=1_000_000,
+            cache_write_5m=1_000_000,
+            cache_write_1h=1_000_000,
+        )
+        expected = {"input": 8.0, "cache_write": 26.0, "cache_read": 0.2, "output": 40.0}
+        for model in ("claude-fable-5-2", "claude-fable-5-2-20261110"):
+            with self.subTest(model=model):
+                cost = meter.cost_of(usage, model, "claude")
+                for component, value in expected.items():
+                    self.assertAlmostEqual(cost[component], value)
 
     def test_five_minute_and_one_hour_cache_writes_use_distinct_rates(self):
         cost = meter.cost_of(
@@ -248,10 +361,10 @@ class ClaudeCostCalculationTests(unittest.TestCase):
         self.assertTrue(summary["cost_approx"])
 
     def test_dashboard_cost_breakdown_displays_server_tool_charge(self):
-        dashboard = Path(meter.__file__).with_name("page.html").read_text()
+        dashboard = Path(DASHBOARD_PAGE).read_text()
 
         self.assertIn("cost.server_tools", dashboard)
-        self.assertIn("$0.010 / request", dashboard)
+        self.assertIn("$0.01 / request", dashboard)
 
     def test_inconsistent_cache_detail_and_unknown_dimensions_are_unpriceable(self):
         inconsistent = claude_usage(cache_write_5m=10, cache_write_1h=5)
@@ -271,6 +384,52 @@ class ClaudeCostCalculationTests(unittest.TestCase):
         self.assertEqual(sum(meter.cost_of(
             unknown_geo, "claude-opus-4-8", "claude",
         ).values()), 0.0)
+
+    def test_zeroed_copy_with_stale_cache_split_is_free_and_keeps_cost_covered(self):
+        copied = claude_usage(cache_write_5m=953_342)
+        copied["cache_creation_input_tokens"] = 0
+        source = {
+            "provider": "claude", "client": "claude_code",
+            "label": "Claude Code", "id": "zeroed-copy",
+            "session": "zeroed-copy.jsonl", "path": "/private/not-read",
+            "project": "private", "mtime": 1, "title": None, "model": None,
+        }
+
+        normalized = _normalized_usage(copied)
+        summary = meter.claude_summary(source, [
+            assistant("copied-from-deleted-parent", copied),
+            assistant(
+                "own", claude_usage(input_tokens=1_000_000),
+                "2026-09-07T00:00:01.000Z",
+            ),
+        ])
+
+        self.assertTrue(normalized["billing_available"])
+        self.assertEqual(normalized["cache_creation_5m_input_tokens"], 0)
+        self.assertEqual(sum(meter.cost_of(
+            copied, "claude-opus-4-8", "claude",
+        ).values()), 0.0)
+        self.assertEqual(summary["cost"], 5.0)
+        self.assertTrue(summary["availability"]["cost"])
+        self.assertFalse(summary["cost_approx"])
+
+    def test_zero_cache_total_beside_billed_tokens_still_fails_closed(self):
+        for field in ("output_tokens", "cache_read_input_tokens"):
+            with self.subTest(field=field):
+                usage = claude_usage(cache_write_5m=500)
+                usage["cache_creation_input_tokens"] = 0
+                usage[field] = 10
+
+                self.assertFalse(_normalized_usage(usage)["billing_available"])
+
+    def test_zero_cache_split_row_missing_a_total_still_fails_closed(self):
+        for field in ("cache_read_input_tokens", "cache_creation_input_tokens"):
+            with self.subTest(field=field):
+                usage = claude_usage(cache_write_5m=500)
+                usage["cache_creation_input_tokens"] = 0
+                del usage[field]
+
+                self.assertFalse(_normalized_usage(usage)["billing_available"])
 
     def test_aggregate_only_cache_write_remains_a_labeled_compatibility_estimate(self):
         normalized = _normalized_usage({
@@ -399,6 +558,135 @@ class ClaudeGroupedDiscoveryTests(unittest.TestCase):
         self.assertEqual(loaded.usage.input_tokens.value, 30)
         self.assertEqual(loaded.usage.output_tokens.value, 3)
         self.assertEqual(len(loaded.turns), 2)
+
+    def test_nested_subagent_summary_reconciles_private_component_ownership(self):
+        self.adapter.compatibility = meter._claude_compatibility()
+        source = self.adapter.discover_legacy(
+            DiscoveryContext(home=str(self.root)),
+        )[0]
+
+        summary = self.adapter.summarize_legacy(source)
+        records = summary["_agent_records"]
+        root, child = records
+
+        self.assertEqual(root["id"], source["id"])
+        self.assertEqual(root["kind"], "root")
+        self.assertIsNone(root["parent_id"])
+        self.assertEqual(root["depth"], 0)
+        self.assertEqual(root["tokens"], 11)
+        self.assertEqual(child["kind"], "spawned")
+        self.assertEqual(child["parent_id"], root["id"])
+        self.assertEqual(child["depth"], 1)
+        self.assertEqual(child["tokens"], 22)
+        self.assertEqual(child["label"], "")
+        self.assertIsNone(child["role"])
+        self.assertIsNone(child["session_id"])
+        self.assertEqual(sum(row["tokens"] for row in records), summary["tokens"])
+        self.assertAlmostEqual(
+            sum(row["cost"] for row in records), summary["cost"], places=12,
+        )
+        encoded = repr(records)
+        self.assertNotIn(str(self.nested), encoded)
+        self.assertNotIn("agent-one", encoded)
+        self.assertNotIn("private response", encoded)
+
+    def test_nested_components_report_completed_work_time_not_wall_lifespan(self):
+        self.adapter.compatibility = meter._claude_compatibility()
+        self.main.write_text("".join((
+            json.dumps(user_prompt("2026-09-07T00:00:00.000Z")) + "\n",
+            json.dumps(assistant(
+                "root-work", claude_usage(input_tokens=10, output_tokens=1),
+                "2026-09-07T02:00:00.000Z",
+            )) + "\n",
+            json.dumps(turn_duration(
+                600000, "2026-09-07T02:00:00.000Z",
+            )) + "\n",
+            json.dumps(user_prompt("2026-09-07T02:30:00.000Z")) + "\n",
+        )))
+        self.nested.write_text("".join((
+            json.dumps(user_prompt("2026-09-07T03:00:00.000Z")) + "\n",
+            json.dumps(assistant(
+                "child-work", claude_usage(input_tokens=20, output_tokens=2),
+                "2026-09-07T04:00:00.000Z",
+            )) + "\n",
+            json.dumps(turn_duration(
+                120000, "2026-09-07T04:00:00.000Z",
+            )) + "\n",
+        )))
+        source = self.adapter.discover_legacy(
+            DiscoveryContext(home=str(self.root)),
+        )[0]
+
+        root, child = self.adapter.summarize_legacy(source)["_agent_records"]
+
+        self.assertEqual(root["work_time_s"], 600)
+        self.assertEqual(child["work_time_s"], 120)
+
+    def test_stale_nonterminal_components_are_incomplete(self):
+        self.adapter.compatibility = meter._claude_compatibility()
+        for path in (self.main, self.nested):
+            rows = [json.loads(line) for line in path.read_text().splitlines()]
+            for row in rows:
+                row["message"]["stop_reason"] = None
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        source = self.adapter.discover_legacy(
+            DiscoveryContext(home=str(self.root)),
+        )[0]
+
+        with mock.patch("token_meter.runtimes.claude.time.time", return_value=2_000_000_000):
+            records = self.adapter.summarize_legacy(source)["_agent_records"]
+
+        self.assertEqual(
+            {record["activity_state"] for record in records}, {"incomplete"},
+        )
+
+    def test_message_update_improves_usage_without_changing_first_owner(self):
+        self.adapter.compatibility = meter._claude_compatibility()
+        self.nested.write_text("".join((
+            json.dumps(assistant(
+                "shared", claude_usage(input_tokens=30, output_tokens=3),
+                "2026-09-07T00:00:01.000Z",
+            )) + "\n",
+            json.dumps(assistant(
+                "unique", claude_usage(input_tokens=20, output_tokens=2),
+                "2026-09-07T00:00:02.000Z",
+            )) + "\n",
+        )))
+        source = self.adapter.discover_legacy(
+            DiscoveryContext(home=str(self.root)),
+        )[0]
+
+        summary = self.adapter.summarize_legacy(source)
+        root, child = summary["_agent_records"]
+
+        self.assertEqual(root["tokens"], 33)
+        self.assertEqual(child["tokens"], 22)
+        self.assertEqual(summary["tokens"], 55)
+
+    def test_nested_component_hierarchy_uses_opaque_ids_and_distinct_idless_rows(self):
+        self.adapter.compatibility = meter._claude_compatibility()
+        grandchild = (
+            self.nested.with_suffix("") / "subagents" / "agent-two.jsonl"
+        )
+        grandchild.parent.mkdir(parents=True)
+        idless = assistant(
+            None, claude_usage(input_tokens=3, output_tokens=4),
+            "2026-09-07T00:00:03.000Z",
+        )
+        grandchild.write_text(json.dumps(idless) + "\n")
+        source = self.adapter.discover_legacy(
+            DiscoveryContext(home=str(self.root)),
+        )[0]
+
+        summary = self.adapter.summarize_legacy(source)
+        root, child, nested = summary["_agent_records"]
+
+        self.assertEqual(nested["parent_id"], child["id"])
+        self.assertEqual(nested["depth"], 2)
+        self.assertEqual(nested["tokens"], 7)
+        self.assertNotIn("agent-two", nested["id"])
+        self.assertNotIn("subagents", nested["id"])
+        self.assertEqual(summary["tokens"], 40)
 
     def test_copied_and_symlinked_transcripts_merge_by_logical_message_id(self):
         copied = self.main.parent / "copied.jsonl"
@@ -560,6 +848,946 @@ class ClaudeGroupedDiscoveryTests(unittest.TestCase):
         self.assertIn("cache_write_1h_tokens", METRICS)
 
 
+class ClaudeForkedSessionTests(unittest.TestCase):
+    """A fork copies its parent's history, then both sessions keep going."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.projects = self.root / "projects"
+        self.parent = self.projects / "-work" / "parent.jsonl"
+        self.fork = self.projects / "-work" / "fork.jsonl"
+        self.parent.parent.mkdir(parents=True)
+        self.adapter = ClaudeRuntimeAdapter(self.projects)
+        self.adapter.compatibility = meter._claude_compatibility()
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    @staticmethod
+    def line(row, session_id=None):
+        if session_id:
+            row = {**row, "sessionId": session_id}
+        return json.dumps(row) + "\n"
+
+    def write_fork(self, tag_sessions=True):
+        parent_id = "parent" if tag_sessions else None
+        fork_id = "fork" if tag_sessions else None
+        prefix = (
+            self.line(user_prompt("2026-09-07T00:00:00.000Z"), parent_id)
+            + self.line(assistant(
+                "p1", claude_usage(input_tokens=10, output_tokens=1),
+                "2026-09-07T00:00:01.000Z",
+            ), parent_id)
+        )
+        self.parent.write_text(prefix + self.line(assistant(
+            "p2", claude_usage(input_tokens=20, output_tokens=2),
+            "2026-09-07T00:01:00.000Z",
+        ), parent_id))
+        self.fork.write_text(
+            prefix
+            + self.line(user_prompt("2026-09-07T00:02:00.000Z"), fork_id)
+            + self.line(assistant(
+                "f1", claude_usage(input_tokens=40, output_tokens=4),
+                "2026-09-07T00:02:01.000Z",
+            ), fork_id)
+        )
+
+    def sources(self):
+        native = {
+            source.session_id: source
+            for source in self.adapter.discover(DiscoveryContext(home=str(self.root)))
+        }
+        legacy = {
+            record["id"]: record
+            for record in self.adapter.discover_legacy(
+                DiscoveryContext(home=str(self.root)),
+            )
+        }
+        return native, legacy
+
+    def test_diverged_fork_and_parent_stay_separate_sessions(self):
+        self.write_fork()
+
+        native, legacy = self.sources()
+
+        self.assertEqual(set(native), {"parent", "fork"})
+        self.assertEqual(set(legacy), {"parent", "fork"})
+        self.assertEqual(legacy["parent"]["_trace_paths"], (str(self.parent),))
+        self.assertEqual(legacy["fork"]["_trace_paths"], (str(self.fork),))
+
+    def write_desktop_rewind(self, prior=("parent",), last_activity=2):
+        desktop = self.root / "desktop"
+        metadata = desktop / "claude-code-sessions" / "account" / "local_rewound.json"
+        metadata.parent.mkdir(parents=True)
+        metadata.write_text(json.dumps({
+            "sessionId": "local_rewound",
+            "cliSessionId": "fork",
+            "priorCliSessionIds": list(prior),
+            "title": "Rewound chat",
+            "lastActivityAt": last_activity,
+        }))
+        self.adapter = ClaudeRuntimeAdapter(self.projects, [desktop])
+        self.adapter.compatibility = meter._claude_compatibility()
+
+    def test_desktop_rewind_branches_are_one_desktop_session(self):
+        self.write_fork()
+        self.write_desktop_rewind()
+
+        native, legacy = self.sources()
+
+        self.assertEqual(set(native), {"fork"})
+        self.assertEqual(set(legacy), {"fork"})
+        record = legacy["fork"]
+        self.assertEqual(record["client"], "claude_desktop")
+        self.assertEqual(record["label"], "Claude Desktop")
+        self.assertEqual(record["title"], "Rewound chat")
+        self.assertEqual(
+            set(record["_trace_paths"]), {str(self.parent), str(self.fork)},
+        )
+        # Shared prefix once, plus each branch's own request: 10 + 20 + 40.
+        self.assertEqual(self.adapter.load(
+            native["fork"], DetailLevel.SUMMARY,
+        ).usage.input_tokens.value, 70)
+        self.assertEqual(self.adapter.summarize_legacy(record)["tokens"], 77)
+
+    def write_realistic_rewind(self):
+        """Desktop copies the prefix into the new branch, rewriting sessionId."""
+        def row(value, uuid, session_id):
+            return self.line({**value, "uuid": uuid}, session_id)
+
+        prefix = (
+            ("u1", user_prompt("2026-09-07T00:00:00.000Z")),
+            ("a1", assistant(
+                "p1", claude_usage(input_tokens=10, output_tokens=1),
+                "2026-09-07T00:00:01.000Z",
+            )),
+            ("d1", turn_duration(5000, "2026-09-07T00:00:05.000Z")),
+        )
+        self.parent.write_text(
+            "".join(row(value, uuid, "parent") for uuid, value in prefix)
+            + row(user_prompt("2026-09-07T00:01:00.000Z"), "u2", "parent")
+            + row(assistant(
+                "p2", claude_usage(input_tokens=20, output_tokens=2),
+                "2026-09-07T00:01:01.000Z",
+            ), "a2", "parent")
+            + row(turn_duration(7000, "2026-09-07T00:01:07.000Z"), "d2", "parent")
+        )
+        self.fork.write_text(
+            "".join(row(value, uuid, "fork") for uuid, value in prefix)
+            + row(user_prompt("2026-09-07T00:02:00.000Z"), "u3", "fork")
+            + row(assistant(
+                "f1", claude_usage(input_tokens=40, output_tokens=4),
+                "2026-09-07T00:02:01.000Z",
+            ), "a3", "fork")
+            + row(turn_duration(11000, "2026-09-07T00:02:11.000Z"), "d3", "fork")
+        )
+
+    def test_desktop_rewind_keeps_the_current_line_last_and_counts_once(self):
+        self.write_realistic_rewind()
+        self.write_desktop_rewind()
+        native, legacy = self.sources()
+        record = legacy["fork"]
+
+        state = self.adapter.recompute_legacy(record)
+        session = self.adapter.load(native["fork"], DetailLevel.FULL)
+        summary = self.adapter.summarize_legacy(record)
+
+        self.assertEqual(set(native), {"fork"})
+        # The abandoned turn first, then the current branch whole.
+        self.assertEqual(
+            [execution["tokens"]["input"] for execution in state["executions"]],
+            [20, 10, 40],
+        )
+        self.assertEqual(state["total_tokens"], 77)
+        self.assertEqual(summary["tokens"], 77)
+        self.assertEqual(summary["context"]["latest"], 40)
+        self.assertEqual(len(session.turns), 3)
+        self.assertEqual(session.usage.input_tokens.value, 70)
+        rows, _corrupt, _available = self.adapter.load_owned_rows(
+            record["_trace_paths"], main_path=record["path"],
+            branches=record["_branch_paths"],
+        )
+        self.assertEqual(
+            [row.get("uuid") for row, _owner in rows],
+            ["u2", "a2", "d2", "u1", "a1", "d1", "u3", "a3", "d3"],
+        )
+        self.assertEqual(
+            {owner for row, owner in rows if row.get("uuid") in ("u1", "a1", "d1")},
+            {str(self.fork)},
+        )
+
+    def test_desktop_rewind_without_a_new_reply_reports_the_current_line(self):
+        self.write_realistic_rewind()
+        # Rewound, edited prompt sent, no reply yet on the current branch.
+        lines = self.fork.read_text().splitlines(keepends=True)
+        self.fork.write_text("".join(lines[:4]))
+        self.write_desktop_rewind()
+        _native, legacy = self.sources()
+
+        summary = self.adapter.summarize_legacy(legacy["fork"])
+        state = self.adapter.recompute_legacy(legacy["fork"])
+
+        self.assertEqual(summary["context"]["latest"], 10)
+        self.assertEqual(state["executions"][-1]["tokens"]["input"], 10)
+        self.assertEqual(summary["tokens"], 33)
+
+    def zero_fork_copy(self, keep_lines=None):
+        zeroed = []
+        for line in self.fork.read_text().splitlines(keepends=True)[:keep_lines]:
+            row = json.loads(line)
+            if row.get("uuid") == "a1":
+                row["message"]["usage"] = claude_usage()
+                line = json.dumps(row) + "\n"
+            zeroed.append(line)
+        self.fork.write_text("".join(zeroed))
+
+    def test_desktop_rewind_keeps_a_paid_reply_its_copy_zeroed(self):
+        self.write_realistic_rewind()
+        self.zero_fork_copy()
+        self.write_desktop_rewind()
+        native, legacy = self.sources()
+
+        summary = self.adapter.summarize_legacy(legacy["fork"])
+        state = self.adapter.recompute_legacy(legacy["fork"])
+
+        self.assertEqual(summary["tokens"], 77)
+        self.assertEqual(self.adapter.load(
+            native["fork"], DetailLevel.SUMMARY,
+        ).usage.input_tokens.value, 70)
+        self.assertEqual(
+            [execution["tokens"]["input"] for execution in state["executions"]],
+            [20, 10, 40],
+        )
+
+    def test_zeroed_copy_without_a_new_reply_reports_the_current_line(self):
+        self.write_realistic_rewind()
+        self.zero_fork_copy(keep_lines=4)
+        self.write_desktop_rewind()
+        native, legacy = self.sources()
+
+        summary = self.adapter.summarize_legacy(legacy["fork"])
+        state = self.adapter.recompute_legacy(legacy["fork"])
+        session = self.adapter.load(native["fork"], DetailLevel.FULL)
+
+        self.assertEqual(summary["tokens"], 33)
+        self.assertEqual(summary["context"]["latest"], 10)
+        self.assertEqual(state["executions"][-1]["tokens"]["input"], 10)
+        self.assertEqual(session.usage.input_tokens.value, 30)
+
+    def test_desktop_rewind_puts_the_canonical_trace_last(self):
+        self.write_realistic_rewind()
+        moved = self.projects / "-a-new" / "fork.jsonl"
+        moved.parent.mkdir()
+        moved.write_text(self.fork.read_text() + self.line({
+            **assistant(
+                "f2", claude_usage(input_tokens=80, output_tokens=8),
+                "2026-09-07T00:03:01.000Z",
+            ),
+            "uuid": "a4",
+        }, "fork"))
+        lines = self.fork.read_text().splitlines(keepends=True)
+        self.fork.write_text("".join(lines[:4]))
+        self.write_desktop_rewind()
+        _native, legacy = self.sources()
+        record = legacy["fork"]
+
+        summary = self.adapter.summarize_legacy(record)
+
+        self.assertEqual(record["_branch_paths"][-1], record["path"])
+        self.assertEqual(summary["context"]["latest"], 80)
+
+    def test_an_earlier_branch_id_finds_the_merged_session(self):
+        self.write_realistic_rewind()
+        self.write_desktop_rewind()
+        _native, legacy = self.sources()
+
+        found = meter.find_session("parent", sources=[legacy["fork"]])
+
+        self.assertIs(found, legacy["fork"])
+
+    def test_desktop_rewind_keeps_earlier_branch_subagents_and_skills(self):
+        self.write_realistic_rewind()
+        listing = self.line({
+            "type": "attachment", "uuid": "k1",
+            "timestamp": "2026-09-07T00:00:00.500Z",
+            "attachment": {"type": "skill_listing", "names": ["pdf", "docx"]},
+        }, "parent")
+        self.parent.write_text(listing + self.parent.read_text())
+        self.fork.write_text(listing.replace('"parent"', '"fork"') + self.fork.read_text())
+        child = self.parent.with_suffix("") / "subagents" / "agent-one.jsonl"
+        child.parent.mkdir(parents=True)
+        child.write_text(self.line(assistant(
+            "s1", claude_usage(input_tokens=300, output_tokens=3),
+            "2026-09-07T00:01:02.000Z",
+        ), "parent"))
+        self.write_desktop_rewind()
+        _native, legacy = self.sources()
+
+        summary = self.adapter.summarize_legacy(legacy["fork"])
+        root, spawned = summary["_agent_records"]
+
+        self.assertEqual((root["depth"], root["tokens"]), (0, 77))
+        self.assertEqual((spawned["depth"], spawned["tokens"]), (1, 303))
+        self.assertEqual(spawned["parent_id"], root["id"])
+        self.assertEqual(summary["tokens"], 380)
+        self.assertEqual(summary["capabilities"]["skills"]["loaded"], 2)
+
+    def test_desktop_rewind_branch_order_follows_prior_ids(self):
+        self.write_realistic_rewind()
+        older = self.projects / "-work" / "older.jsonl"
+        older.write_text(self.line({
+            **assistant(
+                "o1", claude_usage(input_tokens=100, output_tokens=0),
+                "2026-09-06T00:00:00.000Z",
+            ),
+            "uuid": "o1",
+        }, "older"))
+        self.write_desktop_rewind(prior=("older", "parent"))
+
+        _native, legacy = self.sources()
+
+        self.assertEqual(legacy["fork"]["_branch_paths"], (
+            str(older), str(self.parent), str(self.fork),
+        ))
+
+    def test_rewound_branch_without_its_current_trace_keeps_its_own_activity(self):
+        self.write_realistic_rewind()
+        # The record's activity is the current branch's, far after the old one.
+        self.write_desktop_rewind(last_activity=1_900_000_000_000)
+        self.fork.unlink()
+
+        _native, legacy = self.sources()
+
+        self.assertEqual(set(legacy), {"parent"})
+        self.assertEqual(legacy["parent"]["client"], "claude_desktop")
+        # 2026-09-07T00:01:07Z, the old branch's own last row.
+        self.assertEqual(legacy["parent"]["mtime"], 1_788_739_267)
+
+    def test_rewound_branches_are_not_counted_as_desktop_agent_sessions(self):
+        from token_meter import app
+
+        index = {
+            "current": {"source_kind": "agent", "metadata_mtime": 1},
+            "earlier": {"source_kind": "agent", "rewound_into": "current"},
+        }
+        with mock.patch.object(
+            app, "claude_desktop_index", return_value=index,
+        ), mock.patch.object(
+            app, "claude_local_agent_sources",
+            side_effect=lambda rows: list(rows.values()),
+        ):
+            desktop = app.capability_inventory({})["claude_desktop"]
+
+        self.assertEqual(desktop["local_agent_sessions"], 1)
+        self.assertEqual(desktop["traceable_agent_sessions"], 1)
+
+    def test_desktop_rewind_keeps_the_current_id_when_the_old_branch_is_newer(self):
+        self.write_fork()
+        self.write_desktop_rewind()
+        os.utime(self.fork, (1_000_000, 1_000_000))
+
+        native, legacy = self.sources()
+
+        self.assertEqual(set(native), {"fork"})
+        self.assertEqual(legacy["fork"]["path"], str(self.fork))
+
+    def test_a_stale_copy_of_the_same_chat_does_not_keep_an_earlier_branch(self):
+        self.write_realistic_rewind()
+        self.write_desktop_rewind(last_activity=1_796_000_000_000)
+        # Another data root still holds the chat's record from before the rewind.
+        stale = (
+            self.root / "desktop" / "claude-code-sessions" / "older-root" /
+            "local_rewound.json"
+        )
+        stale.parent.mkdir(parents=True)
+        stale.write_text(json.dumps({
+            "sessionId": "local_rewound",
+            "cliSessionId": "parent",
+            "title": "Rewound chat",
+            "lastActivityAt": 1_794_000_000_000,
+        }))
+
+        native, legacy = self.sources()
+
+        self.assertEqual(set(native), {"fork"})
+        self.assertEqual(set(legacy), {"fork"})
+        self.assertEqual(
+            legacy["fork"]["_branch_paths"], (str(self.parent), str(self.fork)),
+        )
+
+    def test_a_newer_record_of_the_same_chat_keeps_its_current_branch(self):
+        self.write_realistic_rewind()
+        self.write_desktop_rewind(last_activity=1_794_000_000_000)
+        # The other copy was used more recently and still holds this branch.
+        other = (
+            self.root / "desktop" / "claude-code-sessions" / "older-root" /
+            "local_rewound.json"
+        )
+        other.parent.mkdir(parents=True)
+        other.write_text(json.dumps({
+            "sessionId": "local_rewound",
+            "cliSessionId": "parent",
+            "title": "Rewound chat",
+            "lastActivityAt": 1_796_000_000_000,
+        }))
+
+        native, legacy = self.sources()
+
+        self.assertEqual(set(native), {"parent", "fork"})
+        self.assertFalse(legacy["parent"].get("_branch_paths"))
+
+    def test_a_moved_agent_branch_is_found_under_its_stale_record(self):
+        def write_agent(root, account, current, prior, activity, rows):
+            metadata = (
+                root / "local-agent-mode-sessions" / account / "org" /
+                "local_chat.json"
+            )
+            trace = (
+                metadata.with_suffix("") / ".claude" / "projects" / "work" /
+                "{}.jsonl".format(current)
+            )
+            trace.parent.mkdir(parents=True)
+            trace.write_text("".join(rows))
+            metadata.write_text(json.dumps({
+                "sessionId": "local_chat",
+                "cliSessionId": current,
+                "priorCliSessionIds": prior,
+                "title": "Agent chat",
+                "lastActivityAt": activity,
+            }))
+
+        def row(message_id, tokens, uuid, session_id):
+            return self.line({
+                **assistant(
+                    message_id, claude_usage(input_tokens=tokens, output_tokens=0),
+                    "2026-09-07T00:0{}:00.000Z".format(tokens // 10),
+                ),
+                "uuid": uuid,
+            }, session_id)
+
+        stale, current = self.root / "stale", self.root / "current"
+        write_agent(stale, "a", "parent", [], 1_794_000_000_000, [
+            row("p1", 10, "a1", "parent"), row("p2", 20, "a2", "parent"),
+        ])
+        write_agent(current, "b", "fork", ["parent"], 1_796_000_000_000, [
+            row("p1", 10, "a1", "fork"), row("f1", 40, "a3", "fork"),
+        ])
+        adapter = ClaudeRuntimeAdapter(self.root / "empty", [current, stale])
+        adapter.compatibility = meter._claude_compatibility()
+
+        native = {
+            source.session_id: source
+            for source in adapter.discover(DiscoveryContext(home=str(self.root)))
+        }
+
+        self.assertEqual(set(native), {"fork"})
+        self.assertEqual(adapter.load(
+            native["fork"], DetailLevel.SUMMARY,
+        ).usage.input_tokens.value, 70)
+
+        # Before the current branch writes a trace, the moved branch stands
+        # alone under the newer record, whose file its revision follows.
+        next(current.rglob("fork.jsonl")).unlink()
+        native = {
+            source.session_id: source
+            for source in adapter.discover(DiscoveryContext(home=str(self.root)))
+        }
+        self.assertEqual(set(native), {"parent"})
+        self.assertEqual(
+            adapter.current_revision(native["parent"]), native["parent"].revision,
+        )
+
+    def test_desktop_rewind_ignores_a_prior_id_that_is_another_current_session(self):
+        self.write_fork()
+        self.write_desktop_rewind()
+        other = self.root / "desktop" / "claude-code-sessions" / "account" / "local_parent.json"
+        other.write_text(json.dumps({
+            "sessionId": "local_parent",
+            "cliSessionId": "parent",
+            "title": "Parent chat",
+            "lastActivityAt": 1,
+        }))
+
+        native, legacy = self.sources()
+
+        self.assertEqual(set(native), {"parent", "fork"})
+        self.assertEqual(legacy["parent"]["title"], "Parent chat")
+
+    def test_copied_prefix_is_counted_once_under_the_parent(self):
+        self.write_fork()
+        native, legacy = self.sources()
+
+        parent = self.adapter.load(native["parent"], DetailLevel.FULL)
+        fork = self.adapter.load(native["fork"], DetailLevel.FULL)
+        self.assertEqual(parent.usage.input_tokens.value, 30)
+        self.assertEqual(fork.usage.input_tokens.value, 40)
+        self.assertEqual(len(parent.turns), 2)
+        self.assertEqual(len(fork.turns), 1)
+
+        parent_summary = self.adapter.summarize_legacy(legacy["parent"])
+        fork_summary = self.adapter.summarize_legacy(legacy["fork"])
+        self.assertEqual(parent_summary["tokens"], 33)
+        self.assertEqual(fork_summary["tokens"], 44)
+        self.assertEqual(
+            self.adapter.recompute_legacy(legacy["fork"])["total_tokens"], 44,
+        )
+
+    def test_prefix_is_counted_once_without_session_id_evidence(self):
+        self.write_fork(tag_sessions=False)
+        native, _legacy = self.sources()
+
+        totals = [
+            self.adapter.load(source, DetailLevel.SUMMARY).usage.input_tokens.value
+            for source in native.values()
+        ]
+
+        self.assertEqual(len(native), 2)
+        self.assertEqual(sum(totals), 70)
+
+    def test_prefix_copied_with_rewritten_session_ids_is_counted_once(self):
+        def row(value, uuid, session_id):
+            return self.line({**value, "uuid": uuid}, session_id)
+
+        prompt = user_prompt("2026-09-07T00:00:00.000Z")
+        shared = assistant(
+            "p1", claude_usage(input_tokens=10, output_tokens=1),
+            "2026-09-07T00:00:01.000Z",
+        )
+        self.parent.write_text(
+            row(prompt, "u1", "parent") + row(shared, "u2", "parent")
+            + row(assistant(
+                "p2", claude_usage(input_tokens=20, output_tokens=2),
+                "2026-09-07T00:01:00.000Z",
+            ), "u3", "parent")
+        )
+        self.fork.write_text(
+            row(prompt, "u1", "fork") + row(shared, "u2", "fork")
+            + row(assistant(
+                "f1", claude_usage(input_tokens=40, output_tokens=4),
+                "2026-09-07T00:02:01.000Z",
+            ), "u4", "fork")
+        )
+        native, _legacy = self.sources()
+
+        totals = {
+            session_id: self.adapter.load(
+                source, DetailLevel.SUMMARY,
+            ).usage.input_tokens.value
+            for session_id, source in native.items()
+        }
+
+        self.assertEqual(totals, {"parent": 30, "fork": 40})
+
+    def test_mixed_copy_evidence_cannot_drop_shared_history(self):
+        def row(value, uuid, session_id):
+            return self.line({**value, "uuid": uuid}, session_id)
+
+        shared = assistant(
+            "m1", claude_usage(input_tokens=10, output_tokens=0),
+        )
+        own = lambda message_id, tokens: assistant(
+            message_id, claude_usage(input_tokens=tokens, output_tokens=0),
+            "2026-09-07T00:05:00.000Z",
+        )
+        work = self.projects / "-work"
+        # Created B, C, A: creation order disagrees with sessionId evidence.
+        (work / "B.jsonl").write_text(
+            row(shared, "u1", "A") + row(own("b1", 1000), "ub", "B")
+        )
+        (work / "C.jsonl").write_text(
+            row(shared, "u1", "C") + row(own("c1", 10000), "uc", "C")
+        )
+        (work / "A.jsonl").write_text(
+            row(shared, "u1", "A") + row(own("a1", 100), "ua", "A")
+        )
+        native, _legacy = self.sources()
+
+        total = sum(
+            self.adapter.load(source, DetailLevel.SUMMARY).usage.input_tokens.value
+            for source in native.values()
+        )
+
+        self.assertEqual(set(native), {"A", "B", "C"})
+        self.assertEqual(total, 11110)
+
+    def test_mixed_copy_formats_keep_each_parents_own_turns(self):
+        def row(value, uuid, session_id):
+            return self.line({**value, "uuid": uuid}, session_id)
+
+        own = lambda message_id, tokens, minute: assistant(
+            message_id, claude_usage(input_tokens=tokens, output_tokens=0),
+            f"2026-09-07T00:0{minute}:00.000Z",
+        )
+        first = assistant("r1", claude_usage(input_tokens=1, output_tokens=0))
+        work = self.projects / "-work"
+        # R, then P copies R keeping R's sessionId, then F copies P rewriting it.
+        # Each parent continues before its fork does, so hosts without file
+        # creation times order them the same way.
+        (work / "R.jsonl").write_text(
+            row(first, "u1", "R") + row(own("r2", 1000, 2), "ur2", "R")
+        )
+        (work / "P.jsonl").write_text(
+            row(first, "u1", "R") + row(own("p1", 10, 1), "up1", "P")
+            + row(own("p2", 10000, 3), "up2", "P")
+        )
+        (work / "F.jsonl").write_text(
+            row(first, "u1", "F") + row(own("p1", 10, 1), "up1", "F")
+            + row(own("f1", 100, 4), "uf1", "F")
+        )
+        native, _legacy = self.sources()
+
+        totals = {
+            session_id: self.adapter.load(
+                source, DetailLevel.SUMMARY,
+            ).usage.input_tokens.value
+            for session_id, source in native.items()
+        }
+
+        self.assertEqual(totals, {"R": 1001, "P": 10010, "F": 100})
+
+    def test_idle_parent_forked_twice_stays_its_own_session(self):
+        work = self.projects / "-work"
+        shared = self.line({**assistant(
+            "m1", claude_usage(input_tokens=1, output_tokens=0),
+        ), "uuid": "u1"}, "P")
+
+        def fork(name, message_id, tokens):
+            (work / f"{name}.jsonl").write_text(shared + self.line({**assistant(
+                message_id, claude_usage(input_tokens=tokens, output_tokens=0),
+                "2026-09-07T00:05:00.000Z",
+            ), "uuid": f"u-{name}"}, name))
+
+        def totals():
+            native, _legacy = self.sources()
+            return {
+                session_id: self.adapter.load(
+                    source, DetailLevel.SUMMARY,
+                ).usage.input_tokens.value
+                for session_id, source in native.items()
+            }
+
+        (work / "P.jsonl").write_text(shared)
+        fork("F2", "b", 100)
+        fork("F1", "a", 10)
+        self.assertEqual(totals(), {"P": 1, "F1": 10, "F2": 100})
+
+        fork("F0", "c", 1000)
+        self.assertEqual(totals(), {"P": 1, "F0": 1000, "F1": 10, "F2": 100})
+
+    def test_copies_with_zeroed_usage_never_own_the_billed_history(self):
+        work = self.projects / "-work"
+
+        def row(message_id, uuid, session_id, tokens):
+            return self.line({**assistant(
+                message_id, claude_usage(input_tokens=tokens, output_tokens=0),
+                "2026-09-07T00:05:00.000Z",
+            ), "uuid": uuid}, session_id)
+
+        # C and F both copied O's first turn with its usage zeroed; C stayed idle.
+        (work / "C.jsonl").write_text(row("m1", "u1", "C", 0))
+        (work / "F.jsonl").write_text(row("m1", "u1", "F", 0) + row("f1", "uf", "F", 10))
+        (work / "O.jsonl").write_text(row("m1", "u1", "O", 100) + row("o2", "uo", "O", 1000))
+        native, _legacy = self.sources()
+
+        totals = {
+            session_id: self.adapter.load(
+                source, DetailLevel.SUMMARY,
+            ).usage.input_tokens.value
+            for session_id, source in native.items()
+        }
+
+        self.assertEqual(sorted(totals.values()), [10, 1100])
+        self.assertEqual(totals["F"], 10)
+
+    def test_zeroed_fork_created_first_does_not_own_the_billed_history(self):
+        work = self.projects / "-work"
+
+        def row(message_id, uuid, session_id, tokens):
+            return self.line({**assistant(
+                message_id, claude_usage(input_tokens=tokens, output_tokens=0),
+                "2026-09-07T00:05:00.000Z",
+            ), "uuid": uuid}, session_id)
+
+        # F is older on disk, but its copy of m1 zeroed the usage O still bills.
+        (work / "F.jsonl").write_text(row("m1", "u1", "F", 0) + row("f1", "uf", "F", 10))
+        (work / "O.jsonl").write_text(row("m1", "u1", "O", 100) + row("o2", "uo", "O", 1000))
+        native, _legacy = self.sources()
+
+        totals = {
+            session_id: self.adapter.load(
+                source, DetailLevel.SUMMARY,
+            ).usage.input_tokens.value
+            for session_id, source in native.items()
+        }
+
+        self.assertEqual(totals, {"O": 1100, "F": 10})
+
+    def test_copied_turns_with_renamed_row_uuids_are_counted_once(self):
+        work = self.projects / "-work"
+
+        def row(message_id, uuid, session_id, tokens, minute):
+            return self.line({**assistant(
+                message_id, claude_usage(input_tokens=tokens, output_tokens=0),
+                f"2026-09-07T00:0{minute}:00.000Z",
+            ), "uuid": uuid}, session_id)
+
+        # P continues before F does, so hosts without file creation times agree.
+        (work / "P.jsonl").write_text(
+            row("m1", "u1", "P", 100, 0) + row("p2", "up", "P", 1000, 1)
+        )
+        (work / "F.jsonl").write_text(
+            row("m1", "u1-copy", "F", 100, 0) + row("f1", "uf", "F", 10, 2)
+        )
+        native, _legacy = self.sources()
+
+        totals = {
+            session_id: self.adapter.load(
+                source, DetailLevel.SUMMARY,
+            ).usage.input_tokens.value
+            for session_id, source in native.items()
+        }
+
+        self.assertEqual(totals, {"P": 1100, "F": 10})
+
+    def test_zeroed_copy_with_renamed_uuids_does_not_own_the_billed_history(self):
+        work = self.projects / "-work"
+
+        def row(message_id, uuid, session_id, tokens):
+            return self.line({**assistant(
+                message_id, claude_usage(input_tokens=tokens, output_tokens=0),
+                "2026-09-07T00:05:00.000Z",
+            ), "uuid": uuid}, session_id)
+
+        (work / "F.jsonl").write_text(row("m1", "u1-copy", "F", 0) + row("f1", "uf", "F", 10))
+        (work / "O.jsonl").write_text(row("m1", "u1", "O", 100) + row("o2", "uo", "O", 1000))
+        native, _legacy = self.sources()
+
+        totals = {
+            session_id: self.adapter.load(
+                source, DetailLevel.SUMMARY,
+            ).usage.input_tokens.value
+            for session_id, source in native.items()
+        }
+
+        self.assertEqual(totals, {"O": 1100, "F": 10})
+
+    def test_parent_gaining_a_fork_refreshes_its_cached_summary(self):
+        self.write_fork()
+        self.fork.unlink()
+        os.utime(self.parent, (1, 1))
+        _native, alone = self.sources()
+        before = meter.source_revision_signature(alone["parent"])
+
+        self.write_fork()
+        os.utime(self.parent, (1, 1))
+        os.utime(self.fork, (2, 2))
+        _native, forked = self.sources()
+
+        self.assertTrue(forked["parent"].get("_work_lineage"))
+        self.assertNotEqual(before, meter.source_revision_signature(forked["parent"]))
+
+    def test_split_changes_the_native_revision_and_parent_signature(self):
+        self.write_fork()
+        lines = self.fork.read_text().splitlines(True)
+        self.fork.write_text("".join(lines[:2]))
+        os.utime(self.fork, (1, 1))
+        native, merged = self.sources()
+        self.assertEqual(set(merged), {"parent"})
+        parent_before = meter.source_revision_signature(merged["parent"])
+        native_before = native["parent"].revision
+
+        self.fork.write_text("".join(lines))
+        os.utime(self.fork, (2, 2))
+        native, split = self.sources()
+
+        self.assertNotEqual(parent_before, meter.source_revision_signature(split["parent"]))
+        self.assertNotEqual(native_before, native["parent"].revision)
+        fork_revision = native["fork"].revision
+        self.assertEqual(self.adapter.current_revision(native["fork"]), fork_revision)
+
+        self.parent.unlink()
+        native, _orphaned = self.sources()
+        self.assertNotEqual(fork_revision, native["fork"].revision)
+
+    def test_fork_detail_tags_use_the_fork_work_identity(self):
+        from token_meter import app as tm_app
+        from token_meter.domain.work import work_identity
+
+        self.write_fork()
+        _native, legacy = self.sources()
+        summary = self.adapter.summarize_legacy(legacy["fork"])
+        public_source = {"id": "fork", "path": str(self.fork)}
+        entry = {"work_type": "debug", "corrections": 0, "correction_labels": 0}
+
+        class Service:
+            def session_key(self, identity):
+                return identity
+
+            def snapshot(self):
+                return {work_identity(summary): entry}
+
+            def session_requests(self, identity, count):
+                return []
+
+        with mock.patch.object(tm_app, "work_insights_settings", return_value={
+            "enabled": True, "areas": [],
+        }), mock.patch.object(tm_app, "work_insights_service", return_value=Service()), \
+                mock.patch.dict(tm_app._summary_cache, {
+                    str(self.fork): {"signature": None, "row": summary},
+                }):
+            tags = tm_app.work_session_tags(public_source)
+
+        self.assertIsNotNone(tags)
+
+    def test_split_and_lost_parent_change_the_fork_cache_signature(self):
+        self.write_fork()
+        lines = self.parent.read_text().splitlines(True)
+        self.parent.write_text("".join(lines[:2]))
+        os.utime(self.parent, (1, 1))
+        _native, merged = self.sources()
+        self.assertEqual(set(merged), {"fork"})
+        before_split = meter.source_revision_signature(merged["fork"])
+
+        self.parent.write_text("".join(lines))
+        os.utime(self.parent, (2, 2))
+        _native, split = self.sources()
+        after_split = meter.source_revision_signature(split["fork"])
+
+        self.parent.unlink()
+        native, orphaned = self.sources()
+        after_loss = meter.source_revision_signature(orphaned["fork"])
+
+        self.assertNotEqual(before_split, after_split)
+        self.assertNotEqual(after_split, after_loss)
+        self.assertEqual(native["fork"].locator.kind, "jsonl")
+        self.assertEqual(
+            self.adapter.load(native["fork"], DetailLevel.SUMMARY)
+            .usage.input_tokens.value,
+            50,
+        )
+
+    def test_fork_has_its_own_work_identity(self):
+        from token_meter.domain.work import work_identity
+
+        self.write_fork()
+        _native, legacy = self.sources()
+        summary = self.adapter.summarize_legacy(legacy["fork"])
+
+        plain = lambda name, path: work_identity({"id": name, "path": str(path)})
+        alone = self.projects / "-work" / "alone.jsonl"
+        alone.write_text(self.line(assistant(
+            "solo", claude_usage(input_tokens=1, output_tokens=1),
+        )))
+        _native, legacy = self.sources()
+        fork_identity = work_identity(legacy["fork"])
+
+        self.assertEqual(fork_identity, work_identity(summary))
+        self.assertNotEqual(fork_identity, plain("fork", self.fork))
+        self.assertNotEqual(work_identity(legacy["parent"]), plain("parent", self.parent))
+        self.assertEqual(work_identity(legacy["alone"]), plain("alone", alone))
+
+        self.parent.unlink()
+        _native, orphaned = self.sources()
+        # Its turns now include the history it used to skip: a fresh identity,
+        # neither the fork's nor whatever the plain identity held while merged.
+        self.assertNotEqual(work_identity(orphaned["fork"]), fork_identity)
+        self.assertEqual(work_identity(orphaned["fork"]), plain("fork", self.fork))
+
+    def test_fork_remains_deletable_as_its_own_trace(self):
+        self.write_fork()
+        native, _legacy = self.sources()
+
+        plan = self.adapter.deletion_plan(native["fork"])
+
+        self.assertEqual(plan.disposition, DeletionDisposition.TRASH)
+        self.assertEqual(
+            [(target.kind, target.value) for target in plan.targets],
+            [("jsonl", str(self.fork))],
+        )
+
+    def test_fork_with_no_new_turns_still_merges_as_a_copy(self):
+        self.write_fork()
+        self.fork.write_text("".join(self.parent.read_text().splitlines(True)[:2]))
+
+        native, _legacy = self.sources()
+
+        self.assertEqual(len(native), 1)
+
+
+class ClaudeDiscoveryCacheTests(unittest.TestCase):
+    COUNT = 600
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.projects = self.root / "projects"
+        self.traces = []
+        for index in range(self.COUNT):
+            trace = self.projects / f"-work-project-{index % 50}" / f"session-{index}.jsonl"
+            trace.parent.mkdir(parents=True, exist_ok=True)
+            rows = [{"type": "user", "timestamp": "2026-08-11T00:00:00Z",
+                     "cwd": "/work/project", "message": {"content": "prompt"}}]
+            rows.extend(assistant(
+                f"msg-{index}-{turn}", claude_usage(input_tokens=1, output_tokens=1),
+            ) for turn in range(3))
+            trace.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            self.traces.append(trace)
+        self.adapter = ClaudeRuntimeAdapter(self.projects, [self.root / "Claude"])
+        self.loads = []
+        original = self.adapter.load_rows
+
+        def counting_load_rows(paths):
+            self.loads.append(tuple(paths))
+            return original(paths)
+
+        self.adapter.load_rows = counting_load_rows
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def discover(self):
+        self.loads.clear()
+        return self.adapter.discover_legacy(DiscoveryContext(home=str(self.root)))
+
+    def test_unchanged_transcripts_are_not_reread_beyond_the_old_cache_limit(self):
+        cold = self.discover()
+        self.assertEqual(len(self.loads), self.COUNT)
+
+        warm = self.discover()
+
+        self.assertEqual(self.loads, [])
+        self.assertEqual(
+            [record["path"] for record in warm], [record["path"] for record in cold],
+        )
+
+    def test_only_a_changed_transcript_is_reread(self):
+        self.discover()
+        changed = self.traces[7]
+        with changed.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(assistant(
+                "msg-new", claude_usage(input_tokens=1, output_tokens=1),
+            )) + "\n")
+
+        self.discover()
+
+        self.assertEqual(self.loads, [(str(changed),)])
+
+    def test_deleted_transcripts_leave_both_caches(self):
+        self.discover()
+        for trace in self.traces:
+            self.adapter.trace_activity(str(trace))
+        self.assertEqual(len(self.adapter._activity_cache), self.COUNT)
+        for trace in self.traces[:100]:
+            trace.unlink()
+
+        self.discover()
+
+        live = {str(trace) for trace in self.traces[100:]}
+        self.assertEqual(len(self.adapter._message_id_cache), self.COUNT - 100)
+        self.assertEqual(set(self.adapter._activity_cache), live)
+
+
 class ClaudeDurationProjectionTests(unittest.TestCase):
     def test_duration_counts_are_allowlisted_without_source_locator(self):
         measured = lambda value: EvidenceValue(value, EvidenceBasis.MEASURED)
@@ -603,6 +1831,46 @@ class ClaudeDurationProjectionTests(unittest.TestCase):
         self.assertEqual(bundle["mcp"]["usage"]["cache_write_5m_tokens"], 10)
         self.assertEqual(bundle["mcp"]["usage"]["cache_write_1h_tokens"], 5)
         self.assertNotIn("/private", json.dumps(bundle))
+
+
+class ClaudeContextWindowTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.projects = self.root / "projects"
+        self.trace = self.projects / "-work" / "session.jsonl"
+        self.trace.parent.mkdir(parents=True)
+        self.adapter = ClaudeRuntimeAdapter(self.projects)
+        self.adapter.compatibility = meter._claude_compatibility()
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def executions_for(self, model):
+        message = assistant("m1", claude_usage(
+            input_tokens=100_000, cache_read=50_000, output_tokens=1,
+        ))
+        message["message"]["model"] = model
+        self.trace.write_text(json.dumps(message) + "\n")
+        source = self.adapter.discover_legacy(
+            DiscoveryContext(home=str(self.root)),
+        )[0]
+        state = self.adapter.recompute_legacy(source)
+        return state["executions"][0], state["series"][0]
+
+    def test_documented_claude_model_reports_context_percentage(self):
+        execution, chart_row = self.executions_for("claude-opus-5-5")
+
+        self.assertEqual(execution["context_window"], 1_000_000)
+        self.assertAlmostEqual(execution["context_pct"], 0.15)
+        self.assertAlmostEqual(chart_row["context_pct"], 0.15)
+
+    def test_undocumented_claude_model_keeps_context_unavailable(self):
+        execution, chart_row = self.executions_for("claude-opus-4-8")
+
+        self.assertIsNone(execution["context_window"])
+        self.assertIsNone(execution["context_pct"])
+        self.assertIsNone(chart_row["context_pct"])
 
 
 if __name__ == "__main__":

@@ -1,14 +1,36 @@
-"""Native read-only adapter for OpenCode's SQLite evidence store."""
+"""Native read-only adapter for OpenCode's SQLite evidence store.
+
+OpenCode storage is versioned. When the database exposes the V2 store
+(`session_v2` + `session_message`), every read path prefers it; V1 databases
+(`session` + `message` + `part`) keep the legacy read path unchanged. Access is
+always read-only and never returns message content.
+
+A user's own request text is read in both schemas, but only for Work insights,
+and the two read paths do not agree on where it lives. The legacy summary reads
+the message row's own string `content` in V1 and that same row's own `text` in
+V2. The detail path never reads `content` at all: it prefers a V1 user
+message's `part` rows and falls back to that message's `text`, which is the
+whole of V2. `part` belongs to V1, and its ids are not a declared relationship
+with V2 messages. Request text bound for the Work classifier is dropped whole,
+never scrubbed, when it carries a credential-shaped token, a host-like value, or
+an account shape, and the gate runs before the cap and the compaction. All three
+predicates are the shared ones Pi runs; the account check bounds itself to the
+address token after an `@`, which keeps `@scope/` ids and version tags.
+"""
 
 import contextlib
+import hashlib
 import json
 import math
 import os
+import re
 import sqlite3
 import time
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
+from token_meter.domain.hourly import counter_snapshot, record_hour
+from token_meter.domain.usage import latest_model
 
 from token_meter.contracts import (
     DeletionPlan,
@@ -27,20 +49,198 @@ from token_meter.contracts import (
     TurnSummary,
     UsageEvidence,
 )
+from token_meter.domain.redaction import (
+    has_account_at,
+    has_secret_token,
+    is_host_like,
+)
+from token_meter.domain.cache_window import CacheRequestTracker
 from token_meter.domain.timing import merge_execution_intervals
 from token_meter.domain.usage import (
+    format_usd,
     distribute_reported_cost_counts,
     normalize_reported_token_count,
 )
+from token_meter.models.discounts import channel_from_provider_name, vendor_price_list
 
 
 DETAIL_MESSAGE_LIMIT = 200
 SUMMARY_MESSAGE_LIMIT = 500
+# Session-level discounts read every assistant message's cost, provider, model,
+# and time (no text); this bound only guards against a pathological store.
+DISCOUNT_MESSAGE_LIMIT = 200_000
+# A queued request is compacted to a short preview, so only the leading slice of
+# a typed request is ever needed. Cap it before compaction, whose whitespace
+# collapse would otherwise split and rejoin the whole prompt once per row across
+# the bounded summary window. Collapsing can only shorten a slice, never lengthen
+# it, so anything past the cap cannot reach the preview.
+WORK_REQUEST_TEXT_CAP = 8 * 1024
+# Bound for walking session.parent_id chains. Real nesting is shallow; the bound
+# keeps a malformed or cyclic chain from costing more than a few lookups.
+MAX_SESSION_ANCESTRY = 32
+
+# OpenCode storage schemas. V1 stores sessions, messages, and parts in separate
+# tables; V2 (2026-10) stores sessions in `session_v2` and messages in
+# `session_message`, with tool and reasoning evidence inlined in the assistant
+# message's `data.content[]` array and the typed request in the user message's
+# own `data.text`. `part` stays a V1 table. A V2 database is preferred whenever
+# it exists; V1 remains the fallback for pre-migration databases.
+V2_SESSION_TABLE = "session_v2"
+V2_MESSAGE_TABLE = "session_message"
+
+
+def database_schema(connection):
+    """Report the newest OpenCode storage schema the database exposes.
+
+    Both V2 tables must exist for the V2 read path; a partial migration stays
+    on V1 so no evidence is silently skipped.
+    """
+    try:
+        rows = connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()
+    except sqlite3.Error:
+        return "v1"
+    names = {str(row[0]) for row in rows}
+    return "v2" if V2_SESSION_TABLE in names and V2_MESSAGE_TABLE in names else "v1"
+
+
+def _session_table(schema):
+    return V2_SESSION_TABLE if schema == "v2" else "session"
+
+
+def _message_table(schema):
+    return V2_MESSAGE_TABLE if schema == "v2" else "message"
+
+
+def _tool_name_query(schema):
+    """Return the distinct-tool-name query for one schema's message store."""
+    if schema == "v2":
+        return (
+            "SELECT DISTINCT json_extract(je.value,'$.name') "
+            "FROM " + _message_table("v2") + " sm, "
+            "json_each(coalesce(json_extract(sm.data,'$.content'),'[]')) je "
+            "WHERE sm.session_id=? AND sm.type='assistant' "
+            "AND json_extract(je.value,'$.type')='tool'"
+        )
+    return (
+        "SELECT DISTINCT json_extract(data,'$.tool') "
+        "FROM part WHERE session_id=? AND json_extract(data,'$.type')='tool'"
+    )
+
+
+def message_model_ref(data, fallback_model="", fallback_provider="", *,
+                      nested_model=False):
+    """Resolve one message's model identity across both storage schemas.
+
+    V1 messages carry flat `modelID`/`providerID` fields; V2 messages carry a
+    `model` object with `id` and `providerID`. The V1 read path never reads the
+    nested object (legacy rows that happen to carry one keep the flat-only
+    resolution), so `nested_model` is enabled only by the V2 read path.
+    """
+    data = data if isinstance(data, dict) else {}
+    if nested_model:
+        reference = data.get("model")
+        if isinstance(reference, dict):
+            return (
+                str(reference.get("id") or fallback_model or "unknown"),
+                str(reference.get("providerID") or fallback_provider or ""),
+            )
+    return (
+        str(data.get("modelID") or fallback_model or "unknown"),
+        str(data.get("providerID") or fallback_provider or ""),
+    )
+
+
+def tool_part_name(part):
+    """Read a tool call's name from a V1 part row or a V2 content entry."""
+    return str(part.get("tool") or part.get("name") or "?")
+
+
+def tool_part_call_id(part):
+    """Read a tool call's opaque id from a V1 part row or a V2 content entry."""
+    return str(part.get("callID") or part.get("id") or "")
+
+
+def tool_part_result(state):
+    """Read a tool call's result value from either schema's state shape."""
+    if not isinstance(state, dict):
+        return None
+    result = state.get("output")
+    return state.get("content") if result is None else result
+
+
+def reasoning_part_bounds(time_obj):
+    """Read a reasoning entry's duration bounds from either schema's shape.
+
+    V1 reasoning parts carry `time.start`/`time.end`; V2 inline reasoning
+    entries carry `time.created`/`time.completed`.
+    """
+    time_obj = time_obj if isinstance(time_obj, dict) else {}
+    started = int_value(time_obj.get("start") or time_obj.get("created"))
+    ended = int_value(time_obj.get("end") or time_obj.get("completed"))
+    return started, ended
 
 
 def _compact_text(value, limit=90):
     value = " ".join(str(value or "").split())
     return value[:limit - 1] + "…" if len(value) > limit else value
+
+
+# OpenCode's own storage migration appended a machine-generated notice to user
+# message text when an attachment's payload could not be carried across, and the
+# notice is stored verbatim in the message row's `text`. Without this, the Work
+# insights classifier is asked to classify OpenCode's migration notice instead of
+# the request. Measured read-only over a real database: 396 occurrences across 229
+# V2 user prompts, and 64 of them landed inside the 90-character preview the
+# classifier actually sees.
+#
+# Two shape facts drive the pattern. The migration appended the notice inline as
+# often as it appended it on its own line, so it is matched anywhere rather than
+# only at a line boundary. And a payload path can itself contain "[" (for example
+# `app/for/[slug] (text/plain)`), so the payload cannot be bounded by the first
+# "]": it runs to the media type, which is the machine-emitted suffix that
+# separates a real notice from a user merely quoting the phrase.
+#
+# That run is non-greedy, so a match ends at the first media-type suffix on its
+# line and covers exactly one notice. A greedy run would instead span from the
+# first notice's "[" all the way to the last suffix on the line, silently
+# removing whatever the user typed between two same-line notices. `[^\n]` still
+# keeps a match on its own line.
+ATTACHMENT_MIGRATION_NOTICE = re.compile(
+    r"\[Attachment unavailable after migration:[^\n]*?"
+    r"\([a-z]+/[a-z0-9.+_-]+\)\]"
+)
+
+
+def _strip_harness_text(value):
+    """Remove OpenCode's injected scaffolding from one user request.
+
+    Returns the request with every recognised injection removed. Only markers
+    whose provenance is established are removed here; a user's own words are
+    never matched. An empty result means the message was scaffolding only, and
+    the caller must treat that as no request at all rather than emitting an
+    empty turn.
+    """
+    if not value:
+        return ""
+    return ATTACHMENT_MIGRATION_NOTICE.sub("", value)
+
+
+def _work_request_is_private(text):
+    """Return whether a typed request must be dropped whole, never scrubbed.
+
+    All three checks are the shared predicates Pi also runs, so key material,
+    host evidence, and account shapes cannot differ between the two adapters.
+    The account check stays bounded to the address token after an `@`, which
+    keeps `@scope/` ids and version tags. A request this gate rejects is never
+    queued and never partially rewritten.
+    """
+    return (
+        has_secret_token(text)
+        or is_host_like(text)
+        or has_account_at(text)
+    )
 
 
 def _json_object(value, default=None):
@@ -146,6 +346,27 @@ def reported_cost(data):
     return (value, True) if math.isfinite(value) and value >= 0 else (0.0, False)
 
 
+# OpenCode's own gateways invoice at their own rates; only an OpenCode
+# discount applies to them, never a vendor's.
+OPENCODE_GATEWAY_PROVIDERS = frozenset(("opencode", "opencode-go"))
+
+
+def message_priced_ms(time_obj, row_created=0):
+    """The one time used to price, discount, and date a message: completed, then
+    created, then the row's own creation time. ``0`` means no recorded time."""
+    time_obj = time_obj if isinstance(time_obj, dict) else {}
+    return (int_value(time_obj.get("completed")) or int_value(time_obj.get("created"))
+            or int_value(row_created))
+
+
+def discount_target(provider_id, model):
+    """Return the (price list, channel) one OpenCode message is discounted under."""
+    provider = str(provider_id or "").strip().lower()
+    if provider in OPENCODE_GATEWAY_PROVIDERS:
+        return "opencode", "any"
+    return vendor_price_list(model, provider), channel_from_provider_name(provider)
+
+
 def distribute_cost(message_cost, usage):
     usage = usage or {}
     return distribute_reported_cost_counts(
@@ -165,6 +386,80 @@ def display_cost(breakdown):
         "cache_read": float((breakdown or {}).get("cache_read") or 0),
         "output": float((breakdown or {}).get("output") or 0)
                   + float((breakdown or {}).get("reasoning") or 0),
+    }
+
+
+def safe_agent_role(value, limit=64):
+    """Keep a short provider-reported agent name, never arbitrary prose."""
+    if not isinstance(value, str):
+        return ""
+    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+        return ""
+    text = " ".join(value.split())
+    lowered = text.lower()
+    if not text or len(text) > limit:
+        return ""
+    if (
+        text.startswith(("/", "\\", "~", "./", "../"))
+        or re.match(r"^[A-Za-z]:[\\/]", text)
+        or "://" in text
+        or lowered.startswith(("bearer ", "sk-", "-----begin "))
+        or any(marker in lowered for marker in (
+            "api_key=", "api-key=", "secret=", "token=",
+        ))
+    ):
+        return ""
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", text):
+        return text
+    return ""
+
+
+def opaque_agent_id(session_id):
+    """Return a stable public agent ID without exposing the private session id."""
+    physical = str(session_id or "")
+    if not physical:
+        return ""
+    digest = hashlib.sha256(
+        b"token-meter:opencode-agent:v1\0" + physical.encode("utf-8", "replace")
+    ).hexdigest()
+    return "opencode-agent-" + digest
+
+
+def session_lineage(session_id, ancestry, max_depth=MAX_SESSION_ANCESTRY):
+    """Resolve one session's family from `{id: (parent_id, directory, archived)}`.
+
+    Returns the resolved root id (empty for a root session or when the chain
+    cannot reach a true root), the nesting depth, the root ancestor's directory,
+    and whether the session or any ancestor is archived. A missing parent, a
+    cycle, or a chain longer than `max_depth` leaves the family unresolved.
+    """
+    own = ancestry.get(session_id) or ("", "", False)
+    parent, directory, archived = own
+    depth = 0
+    seen = {session_id}
+    top_directory = directory
+    resolved = not parent
+    current = parent
+    while current:
+        depth += 1
+        if current in seen or depth > max_depth or current not in ancestry:
+            break
+        seen.add(current)
+        next_parent, next_directory, next_archived = ancestry[current]
+        if next_archived:
+            archived = True
+            break
+        top_directory = next_directory or top_directory
+        if not next_parent:
+            resolved = True
+            break
+        current = next_parent
+    root_id = current if parent and resolved and not archived else ""
+    return {
+        "root_id": root_id,
+        "depth": depth,
+        "directory": top_directory,
+        "archived": bool(archived),
     }
 
 
@@ -190,6 +485,7 @@ class OpenCodeRuntimeAdapter:
         )
         self._models_signature = None
         self._models = {}
+        self._model_windows = {}
         self._source_signature = None
         self._source_records = ()
         self._project_resolver = project_resolver or (lambda value: value)
@@ -209,6 +505,70 @@ class OpenCodeRuntimeAdapter:
             return (str(stat.st_mtime_ns), str(stat.st_size))
         except OSError:
             return ("0", "0")
+
+    def _discounted_message_cost(self, cost, available, provider_id, model, at):
+        """Discount one message's list-price cost once; return ``(cost, discount)``.
+
+        A vendor-provider cost is OpenCode's catalog estimate at list price, so it
+        takes that vendor's rule; a gateway charge takes only an OpenCode rule.
+        Unavailable and free messages are returned unchanged.
+        """
+        discount = self.compatibility.get("discount_amount")
+        if not available or not cost or not callable(discount):
+            return cost, 0.0
+        price_list, channel = discount_target(provider_id, model)
+        if price_list is None:
+            return cost, 0.0
+        return discount(cost, price_list, channel, at or None)
+
+    def _session_discount(self, conn, schema, sid, fallback_model, fallback_provider):
+        """Exact discount over *all* of a session's assistant messages, or ``None``.
+
+        The session row's cost covers every message, while detail and summary
+        rows load only the newest messages; this read-only, content-free query
+        reads only cost, provider, model, and time so the session total stays
+        exact. ``None`` means no discount is configured (or the read failed),
+        and the caller falls back to the loaded messages.
+        """
+        active = self.compatibility.get("cost_discounts_active")
+        if not callable(active) or not active():
+            return None
+        if schema == "v2":
+            query = (
+                "SELECT json_extract(data,'$.cost'), json_type(data,'$.cost'), "
+                "COALESCE(json_extract(data,'$.model.providerID'), json_extract(data,'$.providerID')), "
+                "COALESCE(json_extract(data,'$.model.id'), json_extract(data,'$.modelID')), "
+                "json_extract(data,'$.time.completed'), json_extract(data,'$.time.created'), time_created "
+                "FROM session_message WHERE session_id=? AND json_valid(data) AND ("
+                "type='assistant' OR (type IS NULL AND json_extract(data,'$.role')='assistant')) LIMIT ?"
+            )
+        else:
+            query = (
+                "SELECT json_extract(data,'$.cost'), json_type(data,'$.cost'), "
+                "json_extract(data,'$.providerID'), json_extract(data,'$.modelID'), "
+                "json_extract(data,'$.time.completed'), json_extract(data,'$.time.created'), time_created "
+                "FROM message WHERE session_id=? AND json_valid(data) "
+                "AND json_extract(data,'$.role')='assistant' LIMIT ?"
+            )
+        try:
+            rows = conn.execute(query, (sid, DISCOUNT_MESSAGE_LIMIT)).fetchall()
+        except sqlite3.Error:
+            return None
+        total = 0.0
+        for cost, cost_type, provider, model, completed, created, row_created in rows:
+            if cost_type not in ("integer", "real"):
+                continue
+            cost, available = reported_cost({"cost": cost})
+            if not available or not cost:
+                continue
+            ended_ms = message_priced_ms({"completed": completed, "created": created}, row_created)
+            _value, discount = self._discounted_message_cost(
+                cost, True, str(provider or fallback_provider or ""),
+                str(model or fallback_model or "unknown"),
+                ended_ms / 1000.0 if ended_ms else None,
+            )
+            total += discount
+        return total
 
     def connection(self):
         """Open the live WAL-aware database with writes disabled."""
@@ -250,46 +610,99 @@ class OpenCodeRuntimeAdapter:
                         catalog[(provider_id, str(model_id))] = context
         self._models_signature = signature
         self._models = catalog
+        windows = {}
+        for (_provider, model), window in catalog.items():
+            windows.setdefault(model, set()).add(window)
+        self._model_windows = {
+            model: next(iter(values))
+            for model, values in windows.items() if len(values) == 1
+        }
         return catalog
 
     def model_context_window(self, model_id, provider_id=""):
+        """Resolve one message's window from the cached catalog without rescanning it."""
         catalog = self._load_models()
         key = (str(provider_id or ""), str(model_id or ""))
         if key[0] and key in catalog:
             return catalog[key]
-        matches = {window for (provider, model), window in catalog.items() if model == key[1]}
-        return next(iter(matches)) if len(matches) == 1 else None
+        return self._model_windows.get(key[1])
 
     def _query_source_records(self):
         try:
             with contextlib.closing(self.connection()) as connection:
+                schema = database_schema(connection)
+                session_table = _session_table(schema)
+                # Lightweight ancestry for every session, archived or not, so a
+                # descendant of an archived session can be excluded with it.
+                ancestry_rows = connection.execute(
+                    "SELECT id, parent_id, COALESCE(directory,''), "
+                    "time_archived IS NOT NULL FROM " + session_table
+                ).fetchall()
+                # V2 folds parts into the message store, so only the message
+                # revision subquery applies.
+                revision_terms = [
+                    "COALESCE((SELECT MAX(m.time_updated) FROM "
+                    + _message_table(schema) + " m "
+                    "WHERE m.session_id=s.id),0)",
+                ]
+                if schema != "v2":
+                    revision_terms.append(
+                        "COALESCE((SELECT MAX(p.time_updated) FROM part p "
+                        "WHERE p.session_id=s.id),0)"
+                    )
                 rows = connection.execute(
                     "SELECT s.id, s.directory, COALESCE(s.title,''), "
                     "COALESCE(s.agent,''), COALESCE(s.model,''), "
+                    "s.parent_id, "
                     "s.time_created, s.time_updated, "
                     "MAX(COALESCE(s.time_updated,0), "
-                    "COALESCE((SELECT MAX(m.time_updated) FROM message m "
-                    "WHERE m.session_id=s.id),0), "
-                    "COALESCE((SELECT MAX(p.time_updated) FROM part p "
-                    "WHERE p.session_id=s.id),0)) "
-                    "FROM session s WHERE s.parent_id IS NULL "
-                    "AND s.time_archived IS NULL ORDER BY s.time_updated DESC"
+                    + ", ".join(revision_terms) + ") "
+                    "FROM " + session_table + " s "
+                    "WHERE s.time_archived IS NULL "
+                    "ORDER BY s.time_updated DESC"
                 ).fetchall()
         except (OSError, sqlite3.Error):
             return None
+        ancestry = {
+            str(sid): (str(parent or ""), str(directory or ""), bool(archived))
+            for sid, parent, directory, archived in ancestry_rows
+        }
+        lineages = {}
+        for row in rows:
+            lineages[str(row[0])] = session_lineage(str(row[0]), ancestry)
+        # A session archived as part of an archived family is excluded together
+        # with every descendant, matching OpenCode's own archive semantics.
+        kept = {sid for sid, lineage in lineages.items() if not lineage["archived"]}
+        parents_with_children = {
+            ancestry[sid][0] for sid in kept if ancestry.get(sid, ("",))[0]
+        }
         records = []
-        for sid, directory, title, agent, raw_model, created, updated, revision in rows:
+        for (
+            sid, directory, title, agent, raw_model, parent_id,
+            created, updated, revision,
+        ) in rows:
+            sid = str(sid)
+            if sid not in kept:
+                continue
+            lineage = lineages[sid]
             model = _json_object(raw_model, {}) or {}
             title = str(title or "")
             if title.startswith("New session") or not title.strip():
                 title = ""
+            parent = str(parent_id or "")
             records.append({
-                "id": str(sid),
+                "id": sid,
                 "directory": str(directory or ""),
                 "title": _compact_text(title) or None,
                 "agent": str(agent or ""),
                 "model": str(model.get("id") or "unknown"),
                 "model_provider": str(model.get("providerID") or ""),
+                "parent_id": parent,
+                "root_id": lineage["root_id"],
+                "depth": lineage["depth"],
+                "project_directory": lineage["directory"] or str(directory or ""),
+                "is_child": bool(parent),
+                "has_children": sid in parents_with_children,
                 "created": _seconds(created),
                 "updated": _seconds(updated),
                 "revision": _seconds(revision),
@@ -319,13 +732,22 @@ class OpenCodeRuntimeAdapter:
                 client_id=self.descriptor.runtime_id,
                 session_id=record["id"],
                 display_label=self.descriptor.label,
-                project=self._project_resolver(record["directory"]) or record["agent"] or "No project",
+                project=self._project_for_record(record),
                 locator=SourceLocator("sqlite-session", record["id"]),
                 activity_mtime=record["updated"],
                 revision=SourceRevision((str(record["revision"]), str(record["title"] or ""))),
                 model_ref=model_ref,
             ))
         return tuple(sources)
+
+    def _project_for_record(self, record):
+        """Resolve a session's project, scoping children to their root ancestor."""
+        directory = record.get("project_directory") or record.get("directory")
+        return (
+            self._project_resolver(directory)
+            or ("" if record.get("is_child") else record.get("agent"))
+            or "No project"
+        )
 
     def discover_legacy(self, context):
         return tuple({
@@ -336,13 +758,18 @@ class OpenCodeRuntimeAdapter:
             "id": record["id"],
             "session": record["id"],
             "path": "{}:{}".format(self.descriptor.runtime_id, record["id"]),
-            "project": self._project_resolver(record["directory"]) or record["agent"] or "No project",
+            "project": self._project_for_record(record),
             "mtime": record["updated"],
             "signature_mtime": record["revision"],
             "title": record["title"],
             "model": record["model"],
             "model_provider": record["model_provider"],
             "agent": record["agent"],
+            "agent_parent_id": record["parent_id"],
+            "agent_root_id": record["root_id"],
+            "agent_role": safe_agent_role(record["agent"]),
+            "agent_depth": int(record["depth"]),
+            "agent_has_children": bool(record["has_children"]),
             "tools_loaded": 0,
         } for record in self._records())
 
@@ -350,11 +777,20 @@ class OpenCodeRuntimeAdapter:
         session_id = source.session_id if isinstance(source, SessionSource) else str(source.get("id") or "")
         try:
             with contextlib.closing(self.connection()) as connection:
+                schema = database_schema(connection)
+                revision_terms = [
+                    "COALESCE((SELECT MAX(m.time_updated) FROM "
+                    + _message_table(schema) + " m WHERE m.session_id=s.id),0)",
+                ]
+                if schema != "v2":
+                    revision_terms.append(
+                        "COALESCE((SELECT MAX(p.time_updated) FROM part p "
+                        "WHERE p.session_id=s.id),0)"
+                    )
                 row = connection.execute(
                     "SELECT MAX(COALESCE(s.time_updated,0), "
-                    "COALESCE((SELECT MAX(m.time_updated) FROM message m WHERE m.session_id=s.id),0), "
-                    "COALESCE((SELECT MAX(p.time_updated) FROM part p WHERE p.session_id=s.id),0)) "
-                    "FROM session s WHERE s.id=?",
+                    + ", ".join(revision_terms) + ") "
+                    "FROM " + _session_table(schema) + " s WHERE s.id=?",
                     (session_id,),
                 ).fetchone()
         except (OSError, sqlite3.Error):
@@ -386,28 +822,42 @@ class OpenCodeRuntimeAdapter:
             raise ValueError("source belongs to another runtime")
         try:
             with contextlib.closing(self.connection()) as connection:
+                schema = database_schema(connection)
                 row = connection.execute(
                     "SELECT tokens_input, tokens_output, tokens_reasoning, "
                     "tokens_cache_read, tokens_cache_write, cost, "
-                    "time_created, time_updated FROM session WHERE id=?",
+                    "time_created, time_updated FROM "
+                    + _session_table(schema) + " WHERE id=?",
                     (source.session_id,),
                 ).fetchone()
                 if not row:
                     return self._empty_session(source, detail, "session_missing")
-                message_rows = connection.execute(
-                    "SELECT json_extract(data,'$.role'), "
-                    "json_extract(data,'$.time.created'), "
-                    "json_extract(data,'$.time.completed'), "
-                    "json_extract(data,'$.tokens.output'), "
-                    "json_extract(data,'$.tokens.reasoning') "
-                    "FROM message WHERE session_id=? "
-                    "ORDER BY time_created ASC, id ASC LIMIT ?",
-                    (source.session_id, DETAIL_MESSAGE_LIMIT + 1),
-                ).fetchall()
+                if schema == "v2":
+                    # V2 carries the role in the `type` column and orders
+                    # messages deterministically by `seq`.
+                    message_rows = connection.execute(
+                        "SELECT type, "
+                        "json_extract(data,'$.time.created'), "
+                        "json_extract(data,'$.time.completed'), "
+                        "json_extract(data,'$.tokens.output'), "
+                        "json_extract(data,'$.tokens.reasoning') "
+                        "FROM session_message WHERE session_id=? "
+                        "ORDER BY seq ASC LIMIT ?",
+                        (source.session_id, DETAIL_MESSAGE_LIMIT + 1),
+                    ).fetchall()
+                else:
+                    message_rows = connection.execute(
+                        "SELECT json_extract(data,'$.role'), "
+                        "json_extract(data,'$.time.created'), "
+                        "json_extract(data,'$.time.completed'), "
+                        "json_extract(data,'$.tokens.output'), "
+                        "json_extract(data,'$.tokens.reasoning') "
+                        "FROM message WHERE session_id=? "
+                        "ORDER BY time_created ASC, id ASC LIMIT ?",
+                        (source.session_id, DETAIL_MESSAGE_LIMIT + 1),
+                    ).fetchall()
                 tool_rows = connection.execute(
-                    "SELECT DISTINCT json_extract(data,'$.tool') "
-                    "FROM part WHERE session_id=? AND json_extract(data,'$.type')='tool'",
-                    (source.session_id,),
+                    _tool_name_query(schema), (source.session_id,)
                 ).fetchall()
         except (OSError, sqlite3.Error):
             return self._empty_session(source, detail, "source_unavailable")
@@ -494,52 +944,90 @@ class OpenCodeRuntimeAdapter:
         sid = str(source.get("id") or "")
         try:
             with contextlib.closing(self.connection()) as conn:
+                schema = database_schema(conn)
                 session_row = conn.execute(
                     "SELECT tokens_input, tokens_output, tokens_reasoning, "
                     "tokens_cache_read, tokens_cache_write, cost, time_created, time_updated, model "
-                    "FROM session WHERE id = ?", (sid,)
+                    "FROM " + _session_table(schema) + " WHERE id = ?", (sid,)
                 ).fetchone()
                 if not session_row:
                     return None
                 s_input, s_output, s_reasoning, s_cr, s_cw, s_cost, created, updated, session_model_raw = session_row
-                message_rows = conn.execute(
-                    "SELECT id, data FROM message WHERE session_id=? "
-                    "ORDER BY time_created DESC, id DESC LIMIT ?",
-                    (sid, self.detail_message_limit + 1)).fetchall()
+                if schema == "v2":
+                    # V2 carries the role in the `type` column; `seq` is the
+                    # unique per-session message order.
+                    message_rows = conn.execute(
+                        "SELECT id, type, data, time_created FROM session_message WHERE session_id=? "
+                        "ORDER BY seq DESC LIMIT ?",
+                        (sid, self.detail_message_limit + 1)).fetchall()
+                else:
+                    message_rows = [
+                        (row[0], None, row[1], row[2])
+                        for row in conn.execute(
+                            "SELECT id, data, time_created FROM message WHERE session_id=? "
+                            "ORDER BY time_created DESC, id DESC LIMIT ?",
+                            (sid, self.detail_message_limit + 1)).fetchall()
+                    ]
                 if not message_rows:
                     message_rows = []
                 history_truncated = len(message_rows) > self.detail_message_limit
                 message_rows = message_rows[:self.detail_message_limit]
-                mid_list = [row[0] for row in message_rows]
-                if mid_list:
-                    placeholders = ",".join("?" for _ in mid_list)
-                    part_rows = conn.execute(
-                        f"SELECT message_id, data FROM part WHERE message_id IN ({placeholders}) "
-                        "ORDER BY time_created ASC",
-                        mid_list).fetchall()
-                else:
-                    part_rows = []
+                session_model_ref = decode_json(session_model_raw, {}) or {}
+                full_discount = self._session_discount(
+                    conn, schema, sid,
+                    str(session_model_ref.get("id") or source.get("model") or ""),
+                    str(session_model_ref.get("providerID") or source.get("model_provider") or ""),
+                )
+                if schema != "v2":
+                    # V1 keeps tool and reasoning evidence in a separate part
+                    # table, bounded to the fetched message ids.
+                    mid_list = [row[0] for row in message_rows]
+                    if mid_list:
+                        placeholders = ",".join("?" for _ in mid_list)
+                        part_rows = conn.execute(
+                            f"SELECT message_id, data FROM part WHERE message_id IN ({placeholders}) "
+                            "ORDER BY time_created ASC",
+                            mid_list).fetchall()
+                    else:
+                        part_rows = []
         except (OSError, sqlite3.Error):
             return None
-    
+
         message_rows.reverse()
-    
+
         session_model = decode_json(session_model_raw, {}) or {}
         model_id = str(session_model.get("id") or source.get("model") or "")
         model_provider = str(session_model.get("providerID") or source.get("model_provider") or "")
         context_window = model_context_window(model_id, model_provider)
-    
+
         parts_by_message = defaultdict(list)
         text_parts_by_message = defaultdict(list)
-        for message_id, data_raw in part_rows:
-            data = decode_json(data_raw, None)
-            if not isinstance(data, dict):
-                continue
-            part_type = data.get("type")
-            if part_type in ("tool", "reasoning"):
-                parts_by_message[str(message_id)].append(data)
-            elif part_type == "text" and isinstance(data.get("text"), str):
-                text_parts_by_message[str(message_id)].append(data["text"])
+        if schema == "v2":
+            # V2 inlines tool and reasoning evidence in each assistant message's
+            # content[] array instead of storing parts, and keeps the typed
+            # request in the user message's own data.text.
+            for message_id, msg_type, data_raw, _row_created in message_rows:
+                data = decode_json(data_raw, None)
+                content = data.get("content") if isinstance(data, dict) else None
+                if msg_type != "assistant" or not isinstance(content, list):
+                    continue
+                entries = parts_by_message[str(message_id)]
+                for entry in content:
+                    if (
+                        isinstance(entry, dict)
+                        and entry.get("type") in ("tool", "reasoning")
+                    ):
+                        entries.append(entry)
+        else:
+            for message_id, data_raw in part_rows:
+                data = decode_json(data_raw, None)
+                if not isinstance(data, dict):
+                    continue
+                part_type = data.get("type")
+                if part_type in ("tool", "reasoning"):
+                    parts_by_message[str(message_id)].append(data)
+                elif part_type == "text" and isinstance(data.get("text"), str):
+                    text_parts_by_message[str(message_id)].append(data["text"])
     
         tot = {"input": 0, "cache_write": 0, "cache_read": 0, "output": 0}
         cost = {"input": 0.0, "cache_write": 0.0, "cache_read": 0.0, "output": 0.0}
@@ -549,6 +1037,7 @@ class OpenCodeRuntimeAdapter:
         think_tokens = 0
         think_turns = 0
         think_cost = 0.0
+        session_discount = 0.0
         routine_out = 0
         completed = 0
         first_ts = last_ts = 0.0
@@ -562,11 +1051,13 @@ class OpenCodeRuntimeAdapter:
         last_user_ts = 0.0
         pending_user_prompts = []
     
-        for message_id, data_raw in message_rows:
+        for message_id, msg_type, data_raw, row_created in message_rows:
             data = decode_json(data_raw, None)
             if not isinstance(data, dict):
                 continue
-            role = data.get("role")
+            # V1 carries the role inside data; V2 carries it in the type
+            # column, with the same legacy data.role fallback for a NULL type.
+            role = (msg_type or data.get("role")) if schema == "v2" else data.get("role")
             if role == "user":
                 time_obj = data.get("time")
                 created_ms = int_value(time_obj.get("created")) if isinstance(time_obj, dict) else 0
@@ -596,8 +1087,17 @@ class OpenCodeRuntimeAdapter:
             if total_tok <= 0 and not msg_cost_available and not token_evidence:
                 continue
             idx = len(series) + 1
-            model = str(data.get("modelID") or source.get("model") or "unknown")
-            provider_id = str(data.get("providerID") or model_provider)
+            model, provider_id = message_model_ref(
+                data, source.get("model"), model_provider,
+                nested_model=schema == "v2",
+            )
+            time_obj = data.get("time")
+            priced_ms = message_priced_ms(time_obj, row_created)
+            msg_cost, msg_discount = self._discounted_message_cost(
+                msg_cost, msg_cost_available, provider_id, model,
+                priced_ms / 1000.0 if priced_ms else None,
+            )
+            session_discount += msg_discount
             message_context_window = model_context_window(model, provider_id) or context_window
             user_input = user_prompt_preview([
                 prompt.get("text") or "" for prompt in pending_user_prompts
@@ -650,14 +1150,14 @@ class OpenCodeRuntimeAdapter:
             for part in parts_by_message.get(str(message_id), []):
                 ptype = part.get("type")
                 if ptype == "tool":
-                    name = str(part.get("tool") or "?")
+                    name = tool_part_name(part)
                     ident = tool_identity(name)
-                    call_id = str(part.get("callID") or "")
+                    call_id = tool_part_call_id(part)
                     state = part.get("state") or {}
                     status = str(state.get("status") or "").lower()
                     error = bool(state.get("error") not in (None, "", False)) or status in ("error", "failed")
                     args = state.get("input")
-                    result_value = state.get("output")
+                    result_value = tool_part_result(state)
                     result_present = result_value not in (None, "", [], {})
                     output_chars = observable_output_chars(result_value) if result_present else 0
                     tools.append({
@@ -671,9 +1171,7 @@ class OpenCodeRuntimeAdapter:
                         "skills": skill_names_from_value(args, name),
                     })
                 elif ptype == "reasoning":
-                    rtime = part.get("time") or {}
-                    rstart = int_value(rtime.get("start"))
-                    rend = int_value(rtime.get("end"))
+                    rstart, rend = reasoning_part_bounds(part.get("time"))
                     if rend and rstart:
                         part_reasoning_ms += max(0, rend - rstart)
     
@@ -766,6 +1264,7 @@ class OpenCodeRuntimeAdapter:
                 "id": message_id, "idx": idx, "ts": ts or 0,
                 "time": time.strftime("%H:%M:%S", time.localtime(ts)) if ts else "",
                 "model": model,
+                "model_provider": provider_id,
                 "tokens": {"input": in_tok + cache_tok, "output": out_tok,
                            "reasoning": reasoning_tok,
                            "retrieval": sum(t["output_tokens"] for t in tools),
@@ -773,12 +1272,13 @@ class OpenCodeRuntimeAdapter:
                            "cache_read": cache_read, "cache_write": cache_write,
                            "total": total_tok},
                 "cost": round(tc, 6),
+                "discount_usd": round(msg_discount, 6),
                 "cost_breakdown": {k: round(v, 6) for k, v in c.items()},
                 "tools": tools, "tool_count": len(tools),
                 "reasoning_tokens": reasoning_tok,
                 "context_tokens": ctx_tokens, "context_window": message_context_window,
                 "context_pct": ctx_pct, "duration_ms": duration_ms or None,
-                "summary": f"Execution {idx}: {len(tools)} tools · ${tc:.3f} OpenCode-reported"
+                "summary": f"Execution {idx}: {len(tools)} tools · {format_usd(tc)} OpenCode-reported"
                            if execution_cost_available else f"Execution {idx}: {len(tools)} tools · cost unavailable",
                 "user_message": user_input, "user_input": user_input,
                 "availability": execution_availability,
@@ -793,7 +1293,10 @@ class OpenCodeRuntimeAdapter:
             "input": int(s_input or 0), "cache_write": int(s_cw or 0),
             "cache_read": int(s_cr or 0), "output": int(s_output or 0),
         }
-        s_cost_val = float(s_cost or 0.0)
+        # Discounts are applied per message; older unloaded messages stay at list.
+        if full_discount is not None:
+            session_discount = full_discount
+        s_cost_val = max(0.0, float(s_cost or 0.0) - session_discount)
         total_cost = s_cost_val
         total_tokens = sum(tot.values()) + int(s_reasoning or 0)
         full_cost_breakdown = distribute_cost(total_cost, {
@@ -864,8 +1367,8 @@ class OpenCodeRuntimeAdapter:
     
     def summarize_legacy(self, source, connection=None):
         compat = self._require_compatibility()
-        analyze_language_signal_turns = compat["analyze_language_signal_turns"]
-        attach_language_signals = compat["attach_language_signals"]
+        attach_work_requests = compat["attach_work_requests"]
+        work_on = compat["work_insights_enabled"]()
         compact_text = compat["compact_text"]
         metric_availability = compat["metric_availability"]
         model_context_window = compat["model_context_window"]
@@ -879,31 +1382,53 @@ class OpenCodeRuntimeAdapter:
         try:
             if conn is None:
                 conn = self.connection()
+            schema = database_schema(conn)
             row = conn.execute(
                 "SELECT tokens_input, tokens_output, tokens_reasoning, "
                 "tokens_cache_read, tokens_cache_write, cost, model, "
                 "COALESCE(time_created,0), COALESCE(time_updated,0) "
-                "FROM session WHERE id = ?", (sid,)
+                "FROM " + _session_table(schema) + " WHERE id = ?", (sid,)
             ).fetchone()
             te = []
             message_rows = []
             if row:
                 te = conn.execute(
-                    "SELECT DISTINCT json_extract(data,'$.tool') as name "
-                    "FROM part WHERE session_id=? AND json_extract(data,'$.type')='tool'",
-                    (sid,)
+                    _tool_name_query(schema), (sid,)
                 ).fetchall()
-                message_rows = conn.execute(
-                    "SELECT data, time_created FROM message WHERE session_id=? "
-                    "AND json_extract(data,'$.role') IN ('user','assistant') "
-                    "ORDER BY time_created DESC, id DESC LIMIT ?",
-                    (sid, SUMMARY_MESSAGE_LIMIT)
-                ).fetchall()
+                if schema == "v2":
+                    # V2 carries the role in the `type` column; `seq` is the
+                    # unique per-session message order.
+                    message_rows = [
+                        (msg_type, data_raw, row_created)
+                        for msg_type, data_raw, row_created in conn.execute(
+                            "SELECT type, data, time_created FROM session_message "
+                            "WHERE session_id=? AND type IN ('user','assistant') "
+                            "ORDER BY seq DESC LIMIT ?",
+                            (sid, SUMMARY_MESSAGE_LIMIT)
+                        ).fetchall()
+                    ]
+                else:
+                    message_rows = [
+                        (None, data_raw, row_created)
+                        for data_raw, row_created in conn.execute(
+                            "SELECT data, time_created FROM message WHERE session_id=? "
+                            "AND json_extract(data,'$.role') IN ('user','assistant') "
+                            "ORDER BY time_created DESC, id DESC LIMIT ?",
+                            (sid, SUMMARY_MESSAGE_LIMIT)
+                        ).fetchall()
+                    ]
                 message_rows.reverse()
+                summary_model = decode_json(row[6], {}) or {}
+                full_discount = self._session_discount(
+                    conn, schema, sid,
+                    str(summary_model.get("id") or source.get("model") or "unknown"),
+                    str(summary_model.get("providerID") or source.get("model_provider") or ""),
+                )
         except (OSError, sqlite3.Error):
             row = None
             te = []
             message_rows = []
+            full_discount = None
         finally:
             if owns_connection and conn is not None:
                 conn.close()
@@ -915,6 +1440,7 @@ class OpenCodeRuntimeAdapter:
             )
         s_input, s_output, s_reasoning, s_cr, s_cw, s_cost, s_model_raw, created, updated = row
         s_cost_val = float(s_cost or 0.0)
+        session_discount = 0.0
         inp = int(s_input or 0)
         out = int(s_output or 0)
         reasoning = int(s_reasoning or 0)
@@ -942,6 +1468,7 @@ class OpenCodeRuntimeAdapter:
     
         tokens = inp + out + reasoning + cre + cw
         models = set()
+        model_events = []
         model_cost = defaultdict(float)
         model_tok = defaultdict(int)
         model_stats = {}
@@ -954,29 +1481,67 @@ class OpenCodeRuntimeAdapter:
         turns = 0
         active_intervals = []
         last_user_ms = 0
+        last_assistant_finish = None
+        last_assistant_ms = 0
     
         # Message metadata is sufficient for exact executions, calendar-day usage,
-        # model attribution, context, and response timing. Part text remains unread.
-        signal_turns = []
-        for data_raw, row_created in message_rows:
+        # model attribution, context, and response timing. Only a user's own
+        # request text is read, and only for the Work insights queue.
+        work_turns = []
+        work_events = []
+        cache_tracker = CacheRequestTracker()
+        for msg_type, data_raw, row_created in message_rows:
             data = decode_json(data_raw, None)
             if not isinstance(data, dict):
                 continue
-            role = data.get("role")
+            # V1 carries the role inside data; V2 carries it in the type column.
+            role = data.get("role") if msg_type is None else msg_type
             time_obj = data.get("time") if isinstance(data.get("time"), dict) else {}
             created_ms = int_value(time_obj.get("created")) or int_value(row_created)
             completed_ms = int_value(time_obj.get("completed"))
             if role == "user":
                 last_user_ms = created_ms
-                content = data.get("content")
-                if isinstance(content, str) and content.strip() and len(signal_turns) < 5:
-                    signal_turns.append({
-                        "ts": created_ms / 1000.0 if created_ms else 0,
-                        "text": compact_text(content, 90), "model": model,
-                    })
+                # Request text is Work-only: read it only while the feature is
+                # enabled, so an off-path summary never touches the prompt. Pi
+                # gates the same way at its adapter level.
+                if work_on:
+                    # V1 keeps the typed request in the message row's own
+                    # string `content`; V2 has no `content` and keeps it in the
+                    # same row's own `text`. `part` is V1's text store and is not
+                    # read here.
+                    request_text = data.get("content")
+                    if not (isinstance(request_text, str)
+                            and request_text.strip()):
+                        request_text = data.get("text")
+                    if (isinstance(request_text, str) and request_text.strip()
+                            and not _work_request_is_private(request_text)):
+                        # The gate above already ran, so this is the user's own
+                        # text. Strip before the cap and the compaction: the
+                        # preview keeps only the first 90 characters, so a
+                        # leading injection would otherwise be the whole thing
+                        # the classifier ever sees, and capping first could
+                        # leave the survivor mostly scaffolding. Scaffolding on
+                        # its own is not a request, so a turn is emitted only
+                        # when something of the user's own survives.
+                        request_text = _strip_harness_text(request_text)
+                        if request_text.strip():
+                            work_turns.append({
+                                "ts": created_ms / 1000.0 if created_ms
+                                else 0,
+                                "text": compact_text(
+                                    request_text[:WORK_REQUEST_TEXT_CAP], 90,
+                                ),
+                                "model": model,
+                            })
                 continue
             if role != "assistant":
                 continue
+            # OpenCode records a per-message `finish` reason; keep the latest
+            # assistant turn's reason and time so the run's own completion can be
+            # resolved from evidence rather than recency alone.
+            last_assistant_finish = data.get("finish")
+            if created_ms:
+                last_assistant_ms = created_ms
     
             turns += 1
             usage = usage_counts(data)
@@ -984,11 +1549,24 @@ class OpenCodeRuntimeAdapter:
             output_evidence = usage["output_available"]
             msg_tokens = context_tokens(usage)
             msg_cost, msg_cost_available = reported_cost(data)
-            msg_model = str(data.get("modelID") or model)
-            msg_provider = str(data.get("providerID") or model_provider)
+            msg_model, msg_provider = message_model_ref(
+                data, model, model_provider, nested_model=schema == "v2",
+            )
             msg_window = model_context_window(msg_model, msg_provider) or context_window
-            end_ms = completed_ms or created_ms
-            ts = end_ms / 1000.0 if end_ms else (last_ts or 0)
+            end_ms = message_priced_ms(time_obj, row_created)
+            # The same time prices, discounts, and dates the message; none means undated.
+            ts = end_ms / 1000.0 if end_ms else 0
+            msg_cost, msg_discount = self._discounted_message_cost(
+                msg_cost, msg_cost_available, msg_provider, msg_model, ts or None,
+            )
+            session_discount += msg_discount
+            if input_evidence:
+                target_list, target_channel = discount_target(msg_provider, msg_model)
+                cache_tracker.observe(
+                    ts, msg_model, usage,
+                    start_ts=created_ms / 1000.0 if created_ms else None,
+                    discount_price_list=target_list, discount_channel=target_channel,
+                )
             duration_s = max(0.0, (completed_ms - created_ms) / 1000.0) \
                 if created_ms and completed_ms else 0.0
             input_tokens = (usage["input_tokens"] + usage["cache_read_input_tokens"]
@@ -996,7 +1574,11 @@ class OpenCodeRuntimeAdapter:
             output_tokens = usage["output_tokens"] + usage["reasoning_tokens"]
     
             models.add(msg_model)
+            model_events.append((ts, msg_model))
             model_cost[msg_model] += msg_cost
+            if work_on:
+                work_events.append(((created_ms or end_ms) / 1000.0 if (created_ms or end_ms) else 0, msg_cost,
+                                    msg_model, ""))
             model_tok[msg_model] += msg_tokens
             stats = model_stats.setdefault(msg_model, {
                 "cost": 0.0, "tokens": 0, "input_tokens": 0,
@@ -1006,6 +1588,7 @@ class OpenCodeRuntimeAdapter:
                 "reasoning_unavailable_executions": 0,
                 "token_covered_executions": 0,
                 "io_covered_executions": 0,
+                "io_covered_input_tokens": 0, "io_covered_output_tokens": 0,
                 "cost_covered_executions": 0,
                 "cost_covered_output_tokens": 0,
                 "cost_covered_cost": 0.0,
@@ -1014,6 +1597,8 @@ class OpenCodeRuntimeAdapter:
                 "output_evidence": False,
             })
             stats["cost"] += msg_cost
+            if msg_discount:
+                stats["discount_usd"] = stats.get("discount_usd", 0.0) + msg_discount
             stats["tokens"] += msg_tokens
             stats["input_tokens"] += input_tokens
             stats["output_tokens"] += output_tokens
@@ -1023,6 +1608,8 @@ class OpenCodeRuntimeAdapter:
                 stats["token_covered_executions"] += 1
             if input_evidence and output_evidence:
                 stats["io_covered_executions"] += 1
+                stats["io_covered_input_tokens"] += input_tokens
+                stats["io_covered_output_tokens"] += output_tokens
             if input_evidence:
                 stats["cache_covered_input_tokens"] += input_tokens
             if msg_cost_available and output_evidence:
@@ -1055,6 +1642,7 @@ class OpenCodeRuntimeAdapter:
                     "reasoning_unavailable_executions": 0,
                     "token_covered_executions": 0,
                     "io_covered_executions": 0,
+                    "io_covered_input_tokens": 0, "io_covered_output_tokens": 0,
                     "cost_covered_executions": 0,
                     "cost_covered_output_tokens": 0,
                     "cost_covered_cost": 0.0,
@@ -1062,7 +1650,10 @@ class OpenCodeRuntimeAdapter:
                     "cost_evidence": False, "input_evidence": False,
                     "output_evidence": False,
                 })
+                before = counter_snapshot(daily)
                 daily["cost"] += msg_cost
+                if msg_discount:
+                    daily["discount_usd"] = daily.get("discount_usd", 0.0) + msg_discount
                 daily["input_tokens"] += input_tokens
                 daily["output_tokens"] += output_tokens
                 daily["cache_read_tokens"] += usage["cache_read_input_tokens"]
@@ -1071,6 +1662,8 @@ class OpenCodeRuntimeAdapter:
                     daily["token_covered_executions"] += 1
                 if input_evidence and output_evidence:
                     daily["io_covered_executions"] += 1
+                    daily["io_covered_input_tokens"] += input_tokens
+                    daily["io_covered_output_tokens"] += output_tokens
                 if input_evidence:
                     daily["cache_covered_input_tokens"] += input_tokens
                 if msg_cost_available and output_evidence:
@@ -1089,6 +1682,7 @@ class OpenCodeRuntimeAdapter:
                 daily["cost_evidence"] = daily["cost_evidence"] or msg_cost_available
                 daily["input_evidence"] = daily["input_evidence"] or input_evidence
                 daily["output_evidence"] = daily["output_evidence"] or output_evidence
+                record_hour(daily, ts, before)
     
             if msg_tokens or isinstance(data.get("tokens"), dict):
                 context_samples.append(msg_tokens)
@@ -1163,16 +1757,22 @@ class OpenCodeRuntimeAdapter:
             throughput=bool(performance_samples), cache=session_token_evidence,
             context=bool(context_window and context_samples), timing=bool(active_s),
         )
+        # The session total covers every message, so its discount must too.
+        if full_discount is not None:
+            session_discount = full_discount
+        s_cost_val = max(0.0, s_cost_val - session_discount)
         row = summary_row(
             source, source.get("title"), s_cost_val, tokens, turns, models,
             first_ts, last_ts, model_cost, model_tok, day_cost, False, active,
             inp + cre + cw, out + reasoning, model_stats, model_daily_rows, performance_samples,
-            wait_samples, availability,
+            wait_samples, availability, discount_usd=session_discount,
+            cache_request=cache_tracker.facts(),
         )
         row["primary_model"] = max(
             model_stats,
             key=lambda name: (model_stats[name]["executions"], model_stats[name]["tokens"]),
         ) if model_stats else model
+        row["latest_model"] = latest_model(model_events, row["primary_model"])
         row["context"] = {
             "window": context_window,
             "latest": latest_context or None,
@@ -1183,9 +1783,109 @@ class OpenCodeRuntimeAdapter:
         row["_context_samples"] = context_samples[-self.context_sample_limit:]
         row["terminal"] = False
         row["_tool_evidence"] = summarize_tool_evidence(tool_evidence)
-        signal_rollups, signal_events = analyze_language_signal_turns(signal_turns)
-        attach_language_signals(row, signal_rollups, signal_events)
+        # Mark a child session so the browser can keep it out of the default
+        # session list while still counting its spend. Only the resolved root
+        # session id is published: it is itself a discovered, listed session, so
+        # the raw (possibly unlisted) parent reference never leaves the server.
+        if source.get("agent_parent_id"):
+            row["is_child_session"] = True
+            root_id = str(source.get("agent_root_id") or "")
+            if root_id:
+                row["root_session_id"] = root_id
+            row["child_depth"] = max(1, int(source.get("agent_depth") or 1))
+            row["child_agent_role"] = safe_agent_role(
+                source.get("agent_role")
+            ) or None
+        # Tool rows carry no per-message timing here, so OpenCode requests get cost slices but no action evidence.
+        attach_work_requests(row, work_turns, events=work_events)
+        # A run is done only when its last assistant turn ended with OpenCode's
+        # `stop` reason and no user prompt arrived afterwards. A later prompt means
+        # the session was resumed, so its own completion is still unconfirmed.
+        assistant_terminal = bool(
+            last_assistant_finish == "stop"
+            and (not last_user_ms or last_user_ms <= last_assistant_ms)
+        )
+        agent_records = self._agent_record_for(
+            source, row, terminal=assistant_terminal,
+            cost_value=s_cost_val, cost_available=session_cost_available,
+            tokens_available=session_token_evidence,
+            input_tokens=inp, output_tokens=out, reasoning=reasoning,
+            cache_read=cre, cache_write=cw, total_tokens=tokens,
+            first_ts=first_ts, last_ts=last_ts, work_time_s=active_s,
+        )
+        if agent_records:
+            row["_agent_records"] = agent_records
         return row
+
+    def _agent_record_for(
+        self, source, row, *, cost_value, cost_available, tokens_available,
+        input_tokens, output_tokens, reasoning, cache_read, cache_write,
+        total_tokens, first_ts, last_ts, work_time_s, terminal=False,
+    ):
+        """Describe a child session as one spawned agent record.
+
+        A root session contributes no record. A child contributes a single
+        `spawned` record whose parent is the opaque digest of the parent
+        session id, so no private session identity is projected. A reported cost
+        of zero is a measured free-tier price, not missing evidence, so
+        availability is decided by column validity rather than by magnitude.
+        """
+        parent_id = str(source.get("agent_parent_id") or "")
+        is_child = bool(parent_id)
+        # A group needs its root member. A parent session emits a `root` record
+        # when it actually has children; a child emits one `spawned` record.
+        if not is_child and not source.get("agent_has_children"):
+            return []
+        agent_id = opaque_agent_id(source.get("id"))
+        if not agent_id:
+            return []
+        parent_agent_id = opaque_agent_id(parent_id) if is_child else ""
+        if is_child and not parent_agent_id:
+            return []
+        model = str(row.get("primary_model") or source.get("model") or "unknown")
+        last_activity = last_ts or (float(source.get("mtime") or 0) or None)
+        now = time.time()
+        # OpenCode records a per-message `finish` reason, so a completed run is
+        # knowable from its last assistant turn rather than assumed from recency.
+        # Only `stop` is a confirmed finish; `tool-calls`, `length`, or a missing
+        # reason stay nonterminal.
+        activity_state = (
+            "complete" if terminal
+            else "working" if last_activity and now - last_activity <= 90
+            else "incomplete"
+        )
+        session_id = str(source.get("id") or "")
+        role = source.get("agent_role") if is_child else None
+        return [{
+            "id": agent_id,
+            "parent_id": parent_agent_id or None,
+            # The public session id is the established OpenCode session route,
+            # so it stays navigable. The private parent session id is not, and
+            # the group layer falls back to the owning session id for it.
+            "session_id": session_id or None,
+            "runtime": "opencode",
+            "client": "OpenCode",
+            "kind": "spawned" if is_child else "root",
+            "depth": max(1, int(source.get("agent_depth") or 1)) if is_child else 0,
+            "label": _compact_text(source.get("title"), 80),
+            "role": role or None,
+            "model": model,
+            "activity_state": activity_state,
+            "started_at": first_ts,
+            "ended_at": last_ts,
+            "last_activity_at": last_activity,
+            "input_tokens": int(input_tokens or 0),
+            "output_tokens": int(output_tokens or 0),
+            "cache_read_tokens": int(cache_read or 0),
+            "cache_write_tokens": int(cache_write or 0),
+            "reasoning_tokens": int(reasoning or 0),
+            "tokens": int(total_tokens or 0),
+            "tokens_available": bool(tokens_available),
+            "cost": round(float(cost_value or 0.0), 6) if cost_available else None,
+            "cost_available": bool(cost_available),
+            "executions": int(row.get("turns") or 0),
+            "work_time_s": round(float(work_time_s), 3) if work_time_s else None,
+        }]
 
 
     def deletion_plan(self, source):
@@ -1196,6 +1896,9 @@ class OpenCodeRuntimeAdapterProxy:
     """Keep a registry entry stable while tests/configuration change DB paths."""
 
     descriptor = OpenCodeRuntimeAdapter.descriptor
+    # Summaries share the caller's read-only database connection, so they are
+    # never dispatched to cold-index worker processes.
+    worker_summaries = False
 
     def __init__(self, adapter_factory):
         self._adapter_factory = adapter_factory

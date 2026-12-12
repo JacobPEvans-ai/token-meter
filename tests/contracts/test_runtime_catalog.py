@@ -8,6 +8,7 @@ from token_meter.contracts import RuntimeDescriptor
 from token_meter.services.runtime_catalog import runtime_catalog
 from token_meter.runtimes.registry import RuntimeRegistry
 from tests.integration.test_application_composition import SyntheticAdapter
+from tests.dashboard_page import DASHBOARD_PAGE
 
 
 def descriptor(runtime_id="synthetic", label="Synthetic",
@@ -57,7 +58,7 @@ class RuntimeCatalogTests(unittest.TestCase):
             state = meter.dashboard_state_payload({"ok": True})
             with mock.patch.object(meter, "cached_session_sources", return_value=([], True)), \
                     mock.patch.object(meter, "provider_quota_snapshots", return_value=[]), \
-                    mock.patch.object(meter, "budget_settings", return_value={}), \
+                    mock.patch.object(meter, "budget_settings", return_value=meter.normalize_budget_settings({})), \
                     mock.patch.object(meter, "STATE", None), \
                     mock.patch.object(meter, "_xsess", {}):
                 menubar = meter.menubar_state()
@@ -71,7 +72,7 @@ class CatalogAwareClientSourceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.root = Path(__file__).resolve().parents[2]
-        cls.page = (cls.root / "page.html").read_text()
+        cls.page = (Path(DASHBOARD_PAGE)).read_text()
         cls.swift = (cls.root / "menubar" / "TokenMeterMenuBar.swift").read_text()
         cls.tray = (cls.root / "menubar" / "token_meter_tray.py").read_text()
 

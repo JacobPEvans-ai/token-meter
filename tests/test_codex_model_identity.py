@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest import mock
 
 import meter
+from tests.dashboard_page import DASHBOARD_PAGE
 
 
 class CodexModelIdentityTests(unittest.TestCase):
@@ -176,12 +177,15 @@ class CodexModelIdentityTests(unittest.TestCase):
 
     def test_local_action_route_accepts_only_the_opaque_session_key(self):
         handler = object.__new__(meter.H)
+        handler._authenticated = lambda: True  # owner auth has its own tests
         handler.path = "/settings/session-model-identity"
         handler.headers = {
             "Content-Type": "application/json",
             "Content-Length": "115",
             "X-Token-Meter-Action": meter._ACTION_TOKEN,
             "Origin": "http://127.0.0.1:8722",
+            # Every route now requires the loopback Host (DNS-rebinding guard).
+            "Host": "127.0.0.1:8722",
         }
         key = "a" * 64
         body = json.dumps({
@@ -361,6 +365,7 @@ class HermesModelIdentityTests(unittest.TestCase):
 
     def test_local_action_route_forwards_the_hermes_provider(self):
         handler = object.__new__(meter.H)
+        handler._authenticated = lambda: True  # owner auth has its own tests
         handler.path = "/settings/session-model-identity"
         key = "b" * 64
         body = json.dumps({
@@ -373,6 +378,8 @@ class HermesModelIdentityTests(unittest.TestCase):
             "Content-Length": str(len(body)),
             "X-Token-Meter-Action": meter._ACTION_TOKEN,
             "Origin": "http://127.0.0.1:8722",
+            # Every route now requires the loopback Host (DNS-rebinding guard).
+            "Host": "127.0.0.1:8722",
         }
         handler.rfile = io.BytesIO(body)
         handler._send = mock.Mock()
@@ -414,7 +421,7 @@ class HermesModelIdentityTests(unittest.TestCase):
 class CodexModelIdentityDashboardContractTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.page = (Path(__file__).resolve().parents[1] / "page.html").read_text(
+        cls.page = (Path(DASHBOARD_PAGE)).read_text(
             encoding="utf-8"
         )
 

@@ -37,6 +37,7 @@ TRACE_EVENT_TYPES = {
 TRACE_PAGE_BYTES = 60_000
 SCHEMA_SUBJECTS = {
     "sessions", "standardized_trace", "native_structure", "stats",
+    "git_stats", "work_stats",
 }
 TOOL_METRICS = {"tool_calls", "tool_result_tokens"}
 SESSION_METRICS = {"session_count", "context_latest", "context_peak"}
@@ -79,6 +80,17 @@ def _timestamp(value, field):
         raise MCPQueryError(
             "invalid_argument", "{} must be an ISO-8601 timestamp".format(field),
         )
+
+
+def _folded_root_id(source):
+    """Return the root an additive OpenCode child run folds into, if any."""
+    if not isinstance(source, dict) or source.get("provider") != "opencode":
+        return ""
+    return str(source.get("agent_root_id") or "")
+
+
+def _family_key(source, session_id):
+    return (str((source or {}).get("provider") or ""), str(session_id or ""))
 
 
 def _project_matches(project_key, candidate, requested):
@@ -212,6 +224,7 @@ def _execution_records(source, state):
                 ),
                 "total_tokens": tokens.get("total"),
                 "cost_usd": execution.get("cost_usd"),
+                "discount_usd": execution.get("discount_usd"),
                 "active_seconds": timing.get("active_seconds"),
                 "wait_seconds": timing.get("wait_seconds"),
                 "ttft_seconds": timing.get("ttft_seconds"),
@@ -304,6 +317,74 @@ def _tool_records(source, state):
     return rows, projection
 
 
+STAT_ROW_DIMENSIONS = (
+    "runtime", "client", "model_provider", "model", "day", "session_id",
+    "tool_category", "tool_name",
+)
+STAT_ROW_METRICS = {
+    "execution": (
+        "execution_count", "input_tokens", "output_tokens", "cache_read_tokens",
+        "cache_write_tokens", "cache_write_5m_tokens", "cache_write_1h_tokens",
+        "cache_write_unspecified_tokens", "total_tokens", "cost_usd",
+        "discount_usd", "active_seconds", "wait_seconds", "ttft_seconds",
+        "model_calls", "attempts", "retries", "failed_attempts",
+    ),
+    "tool": ("tool_calls", "tool_result_tokens"),
+}
+
+
+def session_stat_rows(source, state):
+    """Compact, content-free statistics rows for both grains of one session.
+
+    Holds only the projected dimensions and numbers the stats aggregation
+    reads, so callers can cache it instead of the full detailed state.
+    """
+    dimensions = []
+    positions = {}
+    context = {}
+    result = {}
+    for grain, build in (("execution", _execution_records), ("tool", _tool_records)):
+        records, projection = build(source, state)
+        context = projection.get("context") or {}
+        rows = []
+        for record in records:
+            values = record.get("dimensions") or {}
+            key = tuple(values.get(name) for name in STAT_ROW_DIMENSIONS)
+            if key not in positions:
+                positions[key] = len(dimensions)
+                dimensions.append(list(key))
+            metrics = record.get("metrics") or {}
+            rows.append([
+                record.get("timestamp"),
+                positions[key],
+                *(metrics.get(name) for name in STAT_ROW_METRICS[grain]),
+            ])
+        result[grain] = rows
+    result["context"] = [context.get("latest"), context.get("peak")]
+    result["dimensions"] = dimensions
+    return result
+
+
+def expand_stat_rows(rows, grain):
+    """Rebuild aggregation records for one grain from ``session_stat_rows``."""
+    names = STAT_ROW_METRICS[grain]
+    latest, peak = rows["context"]
+    dimensions = [dict(zip(STAT_ROW_DIMENSIONS, row)) for row in rows["dimensions"]]
+    records = []
+    for row in rows[grain]:
+        values = dimensions[row[1]]
+        metrics = dict(zip(names, row[2:]))
+        metrics["context_latest"] = latest
+        metrics["context_peak"] = peak
+        records.append({
+            "session_id": values["session_id"],
+            "timestamp": row[0],
+            "dimensions": values,
+            "metrics": metrics,
+        })
+    return records
+
+
 def _record_matches_filters(record, filters):
     dimensions = record.get("dimensions") or {}
     if filters["model"] and dimensions.get("model") != filters["model"]:
@@ -379,19 +460,68 @@ def _aggregate_records(records, metrics, group_by):
     return output
 
 
+# Slack for clock steps between a record's timestamp and its file's mtime.
+ACTIVITY_BOUND_SLACK_S = 86400.0
+
+
 class MCPQueryService:
     """Query local evidence through injected application-owned callbacks."""
 
     def __init__(self, *, sources, find_session, summary, state, revision,
-                 project_key, runtime_descriptors, now=None):
+                 project_key, runtime_descriptors, now=None, stat_rows=None,
+                 activity_bound=None, prefetch=None):
         self._sources = sources
+        self._activity_bound = activity_bound or (lambda _source: None)
+        self._prefetch = prefetch or (lambda _sources, _stats: None)
         self._find_session = find_session
         self._summary = summary
         self._state = state
+        self._stat_rows = stat_rows or self._uncached_stat_rows
         self._revision = revision
         self._project_key = project_key
         self._runtime_descriptors = runtime_descriptors
         self._now = now or time.time
+
+    def _uncached_stat_rows(self, source):
+        state = self._state(source)
+        return session_stat_rows(source, state) if state else None
+
+    def _before(self, source, start):
+        """True when a source's newest possible activity precedes ``start``."""
+        if start is None:
+            return False
+        bound = self._activity_bound(source)
+        return bound is not None and bound < start - ACTIVITY_BOUND_SLACK_S
+
+    def _source_matches(self, source, filters):
+        """Apply the filters a source decides before any trace is parsed."""
+        if filters["runtime"] and source.get("provider") != filters["runtime"]:
+            return False
+        if filters["client"] and (
+            source.get("client") or source.get("provider")
+        ) != filters["client"]:
+            return False
+        if filters.get("session_id") and source.get("id") != filters["session_id"]:
+            return False
+        return not self._before(source, filters["start"])
+
+    def _live_family_roots(self, source_rows):
+        """Return root keys with a current child run that folds into them.
+
+        Only an additive child source (OpenCode) names a resolved root. The
+        child keeps its own state; the root is reported current while any of
+        its child runs is current.
+        """
+        now = self._now()
+        roots = set()
+        for source in source_rows:
+            root_id = _folded_root_id(source)
+            if not root_id:
+                continue
+            row = session_projection(source, self._summary(source) or {}, now)
+            if row.get("state") == "current":
+                roots.add(_family_key(source, root_id))
+        return roots
 
     def sessions(self, scope="current_project", runtime=None, client=None,
                  model=None, state=None, start=None, end=None, cursor=None,
@@ -425,21 +555,23 @@ class MCPQueryService:
                 "invalid_argument", "current project context is unavailable",
             )
         source_rows = list(self._sources() or ())
+        candidates = [
+            source for source in source_rows
+            if (scope != "current_project" or _project_matches(
+                self._project_key, source.get("project"), caller_project,
+            )) and self._source_matches(source, filters)
+        ]
+        self._prefetch(candidates, False)
+        live_roots = self._live_family_roots(source_rows)
         projected = []
         matched_sources = []
-        for source in source_rows:
-            if scope == "current_project" and not _project_matches(
-                self._project_key, source.get("project"), caller_project,
-            ):
-                continue
-            if filters["runtime"] and source.get("provider") != filters["runtime"]:
-                continue
-            if filters["client"] and (
-                source.get("client") or source.get("provider")
-            ) != filters["client"]:
-                continue
+        for source in candidates:
             summary = self._summary(source) or {}
             row = session_projection(source, summary, self._now())
+            if _family_key(source, source.get("id")) in live_roots:
+                # A root whose child run is live is current, matching the
+                # dashboard's folded current-session row for that family.
+                row["state"] = "current"
             if filters["model"] and row.get("model") != filters["model"]:
                 continue
             if filters["state"] and row.get("state") != filters["state"]:
@@ -546,28 +678,24 @@ class MCPQueryService:
         limit = normalize_limit(limit, 20, 100)
         records = []
         matched_sources = []
-        for source in list(self._sources() or ()):
-            if filters["runtime"] and source.get("provider") != filters["runtime"]:
-                continue
-            if filters["client"] and (
-                source.get("client") or source.get("provider")
-            ) != filters["client"]:
-                continue
-            if filters["session_id"] and source.get("id") != filters["session_id"]:
-                continue
+        source_rows = list(self._sources() or ())
+        live_roots = self._live_family_roots(source_rows) if filters["state"] else set()
+        candidates = [
+            source for source in source_rows
+            if self._source_matches(source, filters)
+        ]
+        self._prefetch(candidates, True)
+        for source in candidates:
             summary = self._summary(source) or {}
             listed = session_projection(source, summary, self._now())
+            if _family_key(source, source.get("id")) in live_roots:
+                listed["state"] = "current"
             if filters["state"] and listed.get("state") != filters["state"]:
                 continue
-            detailed = self._state(source)
-            if detailed:
-                source_records, _projection = (
-                    _tool_records(source, detailed)
-                    if grain == "tool"
-                    else _execution_records(source, detailed)
-                )
+            stat_rows = self._stat_rows(source)
+            if stat_rows:
                 source_records = [
-                    record for record in source_records
+                    record for record in expand_stat_rows(stat_rows, grain)
                     if _record_matches_filters(record, filters)
                 ]
             elif grain == "execution":

@@ -1,10 +1,12 @@
 """Native adapter for Claude Code and Claude Desktop JSONL evidence."""
 
+import bisect
 import glob
 import hashlib
 import json
 import math
 import os
+import re
 import time
 from collections import defaultdict
 from datetime import datetime
@@ -28,10 +30,25 @@ from token_meter.contracts import (
     TurnSummary,
     UsageEvidence,
 )
+from token_meter.runtimes.claude_rewind import (
+    add_prior_branches, branch_ordered_paths, copied_later,
+    index_prior_branches, later_copies, prune_zeroed, rewind_fields,
+)
+from token_meter.runtimes.claude_worktrees import session_branch
+from token_meter.domain.cache_window import CacheRequestTracker
+from token_meter.domain.usage import latest_model
+from token_meter.models.catalog import CLAUDE_CONTEXT_WINDOWS
+from token_meter.domain.tools import session_capabilities
 from token_meter.domain.usage import normalize_reported_token_count
+from token_meter.runtimes.claude_agent_facts import agent_identity, dominant_effort, own_models, turn_effort
+from token_meter.runtimes.claude_subagent_text import claude_child_agent_id
 
 
 DEFAULT_MODEL = "claude-sonnet-4-6"
+# Matches the Claude desktop app's own claude://resume session check.
+DESKTOP_RESUME_ID_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
 USAGE_TOKEN_FIELDS = (
     "input_tokens",
     "output_tokens",
@@ -41,7 +58,10 @@ USAGE_TOKEN_FIELDS = (
 MAX_DETAIL_TURNS = 2_000
 MAX_TOOL_EVENTS = 2_000
 ACTIVITY_TAIL_BYTES = 1024 * 1024
-ACTIVITY_CACHE_LIMIT = 512
+_DESKTOP_METADATA_FIELDS = (
+    "cliSessionId", "cwd", "lastActivityAt", "model", "originCwd",
+    "priorCliSessionIds", "sessionId", "title", "userSelectedFolders",
+)
 
 
 def _file_signature(path):
@@ -50,6 +70,45 @@ def _file_signature(path):
         return (str(stat.st_mtime_ns), str(stat.st_size))
     except OSError:
         return ("0", "0")
+
+
+def _record_trace_paths(record):
+    return tuple(record.get("_trace_paths") or (record.get("path") or "",))
+
+
+def _fork_lineage_revision(excluded_paths):
+    """Identity of the parent traces a fork skips; a split, lost or replaced parent changes it."""
+    digest = hashlib.sha256()
+    for path in sorted({str(path) for path in excluded_paths if path}):
+        digest.update(path.encode("utf-8", "surrogatepass"))
+        digest.update(b"\0")
+        try:
+            digest.update(str(os.stat(path).st_ino).encode("ascii"))
+        except OSError:
+            pass
+        digest.update(b"\0")
+    return ("claude-fork-v1", digest.hexdigest())
+
+
+def _group_lineage_revision(trace_paths, excluded_paths):
+    """Cache identity of a session's trace set, so gaining or losing a copy re-summarizes it."""
+    digest = hashlib.sha256()
+    for path in sorted({str(path) for path in trace_paths if path}):
+        digest.update(path.encode("utf-8", "surrogatepass"))
+        digest.update(b"\0")
+    parts = ("claude-group-v1", digest.hexdigest())
+    if excluded_paths:
+        parts += _fork_lineage_revision(excluded_paths)
+    return parts
+
+
+def _assistant_message_id(row):
+    """A copied assistant turn belongs to its parent even if a copy renamed its row uuid."""
+    if not isinstance(row, dict) or row.get("type") != "assistant":
+        return None
+    message = row.get("message")
+    message_id = message.get("id") if isinstance(message, dict) else None
+    return str(message_id) if message_id else None
 
 
 def _mtime(path):
@@ -95,7 +154,20 @@ def _normalized_usage(usage):
     cache_write_unspecified = 0
     cache_duration_valid = True
     cache_duration_complete = cache_write == 0
-    if isinstance(cache_creation, dict):
+    output_count, output_count_reported = normalize_reported_token_count(
+        usage.get("output_tokens")
+    )
+    # Resumed and forked transcripts copy history with the four totals zeroed
+    # but the original cache_creation split left in place; the copy is not billed.
+    zeroed_copy = (
+        all(field in usage for field in USAGE_TOKEN_FIELDS)
+        and input_reported and cache_read_reported and cache_write_reported
+        and output_count_reported
+        and not (input_tokens or cache_read or cache_write or output_count)
+    )
+    if isinstance(cache_creation, dict) and zeroed_copy:
+        cache_duration_complete = True
+    elif isinstance(cache_creation, dict):
         cache_write_5m, cache_write_5m_reported = normalize_reported_token_count(
             cache_creation.get("ephemeral_5m_input_tokens")
         )
@@ -198,6 +270,16 @@ def _normalized_usage(usage):
     }
 
 
+def _content_block_key(block):
+    block_id = block.get("id") or block.get("tool_use_id")
+    if block_id:
+        return ("id", str(block.get("type") or ""), str(block_id))
+    try:
+        return ("value", json.dumps(block, sort_keys=True, default=str))
+    except (TypeError, ValueError):
+        return ("object", id(block))
+
+
 def _has_thinking_block(content):
     return any(
         isinstance(block, dict)
@@ -249,6 +331,22 @@ def _zero_usage_synthetic_marker(model, usage):
     return True
 
 
+def _is_subagent_owner(path):
+    return bool(path) and Path(str(path)).parent.name == "subagents"
+
+
+def _main_thread_turns(owned_messages):
+    """Main-thread turns with usage; subagent turns are not the session's own."""
+    return [m for m in owned_messages if m.get("usage") and not m.get("side")
+            and not _is_subagent_owner(m.get("_owner_path"))
+            and not _zero_usage_synthetic_marker(m.get("model"), m.get("usage"))]
+
+
+def _main_thread_latest_model(owned_messages, fallback=None):
+    """The model the main thread used last; subagent requests are not a model switch."""
+    return latest_model([(m.get("ts"), m.get("model")) for m in _main_thread_turns(owned_messages)], fallback)
+
+
 def _without_zero_usage_synthetic_markers(rows):
     return tuple(
         row for row in rows
@@ -262,9 +360,42 @@ def _without_zero_usage_synthetic_markers(rows):
     )
 
 
+def _billing_channel(compat, source, rows):
+    """The session's billing channel from Settings or request-id shape only."""
+    resolver = compat.get("claude_session_channel")
+    return resolver(source, rows) if callable(resolver) else "unknown"
+
+
 def _compact(value, limit=90):
     value = " ".join(str(value or "").split())
     return value[:limit - 1] + "…" if len(value) > limit else value
+
+
+def _loaded_capabilities(objs):
+    """Return ever-loaded skill and MCP-server names; None when unrecorded."""
+    skills = servers = None
+    for obj in objs or ():
+        attachment = obj.get("attachment") if obj.get("type") == "attachment" else None
+        if not isinstance(attachment, dict):
+            continue
+        kind = attachment.get("type")
+        if kind == "skill_listing":
+            skills = skills if skills is not None else set()
+            skills.update(
+                name for name in attachment.get("names") or () if isinstance(name, str)
+            )
+        elif kind == "deferred_tools_delta":
+            servers = servers if servers is not None else set()
+            for name in attachment.get("addedNames") or ():
+                parts = name.split("__") if isinstance(name, str) else ()
+                if len(parts) > 2 and parts[0] == "mcp" and parts[1]:
+                    servers.add(parts[1])
+        elif kind == "mcp_instructions_delta":
+            servers = servers if servers is not None else set()
+            servers.update(
+                name for name in attachment.get("addedNames") or () if isinstance(name, str)
+            )
+    return skills, servers
 
 
 class ClaudeRuntimeAdapter:
@@ -299,6 +430,11 @@ class ClaudeRuntimeAdapter:
         self._cwd_cache = {}
         self._activity_cache = {}
         self._message_id_cache = {}
+        self._excluded_rows_cache = {}
+        self._desktop_metadata_cache = {}
+        # Optional ``callable(jobs) -> [(key, signature, lineage)]`` that computes
+        # missing lineage elsewhere (a worker pool) before the sequential pass.
+        self.lineage_prefetch = None
 
     def _glob(self, pattern, recursive=False):
         if self.path_cache is not None:
@@ -329,14 +465,39 @@ class ClaudeRuntimeAdapter:
                     ))
         return tuple(paths)
 
+    def _desktop_metadata(self, path):
+        """Parse one metadata file, reusing the last parse while its signature holds."""
+        signature = _file_signature(path)
+        cached = self._desktop_metadata_cache.get(path)
+        if cached is not None and cached[0] == signature:
+            return cached[1]
+        try:
+            with open(path, encoding="utf-8") as handle:
+                row = json.load(handle)
+        except OSError:
+            # A locked or briefly unreadable file keeps its mtime and size, so
+            # caching the failure would hide the session until the file changes.
+            return None
+        except (ValueError, json.JSONDecodeError):
+            row = None
+        if isinstance(row, dict):
+            # Retain only what the index reads; the rest of the file can carry
+            # MCP configuration and permission state.
+            row = {key: row[key] for key in _DESKTOP_METADATA_FIELDS if key in row}
+        self._desktop_metadata_cache[path] = (signature, row)
+        return row
+
     def desktop_index(self, root=None):
         result = {}
-        for path in self.desktop_metadata_paths(root):
-            try:
-                with open(path, encoding="utf-8") as handle:
-                    row = json.load(handle)
-            except (OSError, ValueError, json.JSONDecodeError):
-                continue
+        rewound = {}
+        paths = self.desktop_metadata_paths(root)
+        if root is None:
+            live_paths = set(paths)
+            for path in tuple(self._desktop_metadata_cache):
+                if path not in live_paths:
+                    self._desktop_metadata_cache.pop(path, None)
+        for path in paths:
+            row = self._desktop_metadata(path)
             if not isinstance(row, dict) or not row.get("cliSessionId"):
                 continue
             cli_id = str(row["cliSessionId"])
@@ -378,6 +539,8 @@ class ClaudeRuntimeAdapter:
                 candidate["last_activity_ms"], candidate["metadata_mtime"]
             ) > (previous["last_activity_ms"], previous["metadata_mtime"]):
                 result[cli_id] = candidate
+            index_prior_branches(row, candidate, cli_id, rewound)
+        add_prior_branches(result, rewound)
         return result
 
     def trace_cwd(self, path, max_lines=120):
@@ -437,8 +600,6 @@ class ClaudeRuntimeAdapter:
             "signature": signature,
             "activity": latest,
         }
-        if len(self._activity_cache) > ACTIVITY_CACHE_LIMIT:
-            self._activity_cache.pop(next(iter(self._activity_cache)))
         return latest
 
     def desktop_activity(self, path, desktop):
@@ -482,7 +643,7 @@ class ClaudeRuntimeAdapter:
         return tuple(sorted({str(path) for path in paths})) or (str(main_path),)
 
     @staticmethod
-    def _source_revision(paths, metadata_path="", title=""):
+    def _source_revision(paths, metadata_path="", title="", excluded_paths=()):
         digest = hashlib.sha256()
         for path in sorted({str(path) for path in paths if path}):
             digest.update(path.encode("utf-8", "surrogatepass"))
@@ -495,38 +656,75 @@ class ClaudeRuntimeAdapter:
             digest.hexdigest(),
             *_file_signature(metadata_path or ""),
             str(title or ""),
+            *(_fork_lineage_revision(excluded_paths) if excluded_paths else ()),
         ))
 
     @staticmethod
-    def _locator_paths(locator):
-        if locator.kind != "claude-jsonl-group":
-            return (locator.value,)
+    def _locator_paths(locator, field="paths"):
+        if locator.kind not in ("claude-jsonl-group", "claude-jsonl-fork"):
+            return (locator.value,) if field == "paths" else ()
         try:
             paths = json.loads(locator.value)
         except (TypeError, ValueError, json.JSONDecodeError):
+            return ()
+        if locator.kind == "claude-jsonl-fork":
+            paths = paths.get(field) if isinstance(paths, dict) else None
+        elif field != "paths":
             return ()
         if not isinstance(paths, list):
             return ()
         return tuple(str(path) for path in paths if isinstance(path, str) and path)
 
+    def _glob_literal_name(self, directory_pattern, name, expansions):
+        """Match ``glob(directory_pattern/name)`` with one shared directory expansion.
+
+        A literal final component makes glob test ``lexists`` in every expanded
+        directory, so sharing the expansion keeps its results and order.
+        """
+        if glob.has_magic(name) or os.sep in name or (os.altsep and os.altsep in name):
+            return self._glob(os.path.join(directory_pattern, name))
+        directories = expansions.get(directory_pattern)
+        if directories is None:
+            # Uncached, so one shared listing is never staler than the
+            # per-agent globs it replaces.
+            directories = tuple(glob.glob(directory_pattern))
+            expansions[directory_pattern] = directories
+        return tuple(
+            path for path in (
+                os.path.join(directory, name) for directory in directories
+            )
+            if os.path.lexists(path)
+        )
+
     def local_agent_sources(self, desktop_index):
         sources = []
+        sibling_expansions = {}
         for desktop in desktop_index.values():
             if desktop.get("source_kind") != "agent":
                 continue
-            metadata_path = desktop.get("metadata_path") or ""
-            session_root = metadata_path.rsplit(".json", 1)[0]
-            pattern = os.path.join(
-                session_root, ".claude", "projects", "*",
-                "{}.jsonl".format(desktop.get("cli_session_id")),
-            )
-            paths = self._glob(pattern)
-            if not paths:
-                sibling_pattern = os.path.join(
-                    os.path.dirname(metadata_path), "*", ".claude", "projects", "*",
-                    "{}.jsonl".format(desktop.get("cli_session_id")),
-                )
-                paths = self._glob(sibling_pattern)
+            trace_name = "{}.jsonl".format(desktop.get("cli_session_id"))
+            # A branch moved off a stale record may still keep its trace there.
+            for metadata_path in (desktop.get("metadata_path") or "", *(
+                (desktop["displaced_metadata_path"],)
+                if desktop.get("displaced_metadata_path") else ()
+            )):
+                session_root = metadata_path.rsplit(".json", 1)[0]
+                paths = self._glob(os.path.join(
+                    session_root, ".claude", "projects", "*", trace_name,
+                ))
+                if not paths:
+                    # Sibling sessions share one parent; expanding it per agent is
+                    # quadratic in the number of local agent sessions.
+                    paths = self._glob_literal_name(
+                        os.path.join(
+                            os.path.dirname(metadata_path), "*", ".claude",
+                            "projects", "*",
+                        ),
+                        trace_name,
+                        sibling_expansions,
+                    )
+                if paths:
+                    break
             for path in paths:
                 trace_paths = self._local_agent_trace_paths(path)
                 sources.append({
@@ -535,9 +733,11 @@ class ClaudeRuntimeAdapter:
                     "label": "Claude Desktop",
                     "id": desktop.get("cli_session_id"),
                     "desktop_session_id": desktop.get("desktop_session_id"),
+                    "desktop_rewound_into": desktop.get("rewound_into"),
+                    "desktop_rewind_rank": desktop.get("rewind_rank"),
                     "session": os.path.basename(path),
                     "path": path,
-                    "metadata_path": metadata_path,
+                    "metadata_path": desktop.get("metadata_path") or metadata_path,
                     "project": desktop.get("project") or "No project",
                     "mtime": self.trace_group_activity(trace_paths, desktop),
                     "signature_mtime": max(
@@ -551,27 +751,171 @@ class ClaudeRuntimeAdapter:
                 })
         return sources
 
-    def _record_message_ids(self, record, pass_cache):
-        paths = tuple(record.get("_trace_paths") or (record.get("path") or "",))
-        cache_key = tuple(
-            (str(path), *_file_signature(path)) for path in sorted(paths) if path
+    def _record_lineage(self, record):
+        """Return a record's message IDs, their first timestamps, and row session IDs."""
+        paths = _record_trace_paths(record)
+        cache_key = tuple(sorted(str(path) for path in paths if path))
+        signature = tuple(_file_signature(path) for path in cache_key)
+        cached = self._message_id_cache.get(cache_key)
+        if cached is not None and cached[0] == signature:
+            return cached[1]
+        rows, _corrupt, _available = self.load_rows(paths)
+        message_ts = {}
+        for message in self.logical_messages(rows):
+            if message.get("id"):
+                message_ts.setdefault(str(message["id"]), float(message.get("ts") or 0))
+        row_sessions = frozenset(
+            str(row["sessionId"]) for row in rows
+            if isinstance(row, dict) and row.get("sessionId")
         )
-        message_ids = pass_cache.get(cache_key)
-        if message_ids is None:
-            message_ids = self._message_id_cache.get(cache_key)
-        if message_ids is None:
-            rows, _corrupt, _available = self.load_rows(paths)
-            message_ids = frozenset(
-                str(message["id"])
-                for message in self.logical_messages(rows)
-                if message.get("id")
+        # Some copies zero the usage of rows they copied (keeping or renaming
+        # the row uuid); the trace that still bills a row or message is the
+        # original. Keys are row uuids and assistant message IDs.
+        paid, unpaid = set(), set()
+        for row in rows:
+            message = row.get("message") if isinstance(row, dict) else None
+            if row.get("type") != "assistant" or not isinstance(message, dict):
+                continue
+            usage = message.get("usage") if isinstance(message.get("usage"), dict) else {}
+            billed = any(_safe_int(usage.get(key)) for key in (
+                "input_tokens", "output_tokens",
+                "cache_read_input_tokens", "cache_creation_input_tokens",
+            ))
+            keys = (paid if billed else unpaid)
+            if row.get("uuid"):
+                keys.add("uuid:" + str(row["uuid"]))
+            if message.get("id"):
+                keys.add("message:" + str(message["id"]))
+        # A message billed by any of its rows here is not a zeroed copy.
+        unpaid -= {key for key in paid if key.startswith("message:")}
+        lineage = (
+            frozenset(message_ts), row_sessions, message_ts,
+            frozenset(paid), frozenset(unpaid),
+        )
+        self._message_id_cache[cache_key] = (signature, lineage)
+        return lineage
+
+    def _prefetch_lineage(self, records):
+        """Fill missing lineage through ``lineage_prefetch``; misses fall back to the sequential pass."""
+        if self.lineage_prefetch is None:
+            return
+        jobs, seen = [], set()
+        for record in records:
+            paths = _record_trace_paths(record)
+            key = tuple(sorted(str(path) for path in paths if path))
+            if key in seen:
+                continue
+            seen.add(key)
+            # Taken before the parse: a trace that changes meanwhile is read again next time.
+            signature = tuple(_file_signature(path) for path in key)
+            cached = self._message_id_cache.get(key)
+            if cached is not None and cached[0] == signature:
+                continue
+            jobs.append((key, signature, tuple(str(path) for path in paths)))
+        if not jobs:
+            return
+        try:
+            results = self.lineage_prefetch(jobs) or ()
+        except Exception:
+            return
+        expected = {key: signature for key, signature, _paths in jobs}
+        for key, signature, lineage in results:
+            if (expected.get(key) == signature and isinstance(lineage, tuple)
+                    and len(lineage) == 5):
+                self._message_id_cache[key] = (signature, lineage)
+
+    @staticmethod
+    def _fork_ranks(records, forks, ids, sessions, members, first_own, exclusive,
+                    paid, unpaid):
+        """Order fork groups oldest first; a lower rank owns shared history.
+
+        A pair's own evidence wins, strongest first: a copy that zeroed the
+        usage of rows its partner still bills comes after that partner; a group
+        whose messages are a strict subset of a partner's is its parent; a
+        fork's copied rows may keep its parent's sessionId, so a group whose
+        rows name a partner (and not vice versa) comes after it. Creation time,
+        then the first message a group added itself, then path order
+        everything else and break evidence cycles.
+        """
+        partners = {}
+        for left, right in forks:
+            partners.setdefault(left, set()).add(right)
+            partners.setdefault(right, set()).add(left)
+        record_ids = {
+            root: {str(records[i].get("id") or "") for i in members[root]} - {""}
+            for root in partners
+        }
+
+        def base_key(root):
+            paths = [str(records[i].get("path") or "") for i in members[root]]
+            born = []
+            for path in paths:
+                try:
+                    born.append(float(os.stat(path).st_birthtime))
+                except (OSError, AttributeError):
+                    continue
+            return (
+                min(born) if born else float("inf"),
+                first_own.get(root, float("inf")),
+                min(paths),
             )
-        pass_cache[cache_key] = message_ids
-        return message_ids
+
+        keys = {root: base_key(root) for root in partners}
+        before = {root: set() for root in partners}
+        for left, right in forks:
+            left_zeroed = bool(unpaid[left] & paid[right])
+            right_zeroed = bool(unpaid[right] & paid[left])
+            if left_zeroed != right_zeroed:
+                (before[left] if left_zeroed else before[right]).add(
+                    right if left_zeroed else left
+                )
+                continue
+            if left not in exclusive and ids[left] < ids[right]:
+                before[right].add(left)
+                continue
+            if right not in exclusive and ids[right] < ids[left]:
+                before[left].add(right)
+                continue
+            left_named = bool(record_ids[left] & sessions[right])
+            right_named = bool(record_ids[right] & sessions[left])
+            if left_named and not right_named:
+                before[right].add(left)
+            elif right_named and not left_named:
+                before[left].add(right)
+        ranks = {}
+        remaining = set(partners)
+        while remaining:
+            ready = [root for root in remaining if not (before[root] & remaining)]
+            # An evidence cycle has no ready group; the oldest one breaks it.
+            root = min(ready or remaining, key=keys.__getitem__)
+            ranks[root] = len(ranks)
+            remaining.discard(root)
+        return ranks
 
     def _canonical_records(self, records):
-        """Merge physical records that share a session or logical message ID."""
+        """Merge copies of one session; keep diverged forks apart.
+
+        Records sharing a session ID, or whose message IDs are a subset of
+        another's (a copy, alias, or resumed transcript), are one session.
+        Records that share messages but each add their own are a fork and its
+        parent: the fork skips rows copied verbatim from the parent's traces,
+        so the shared history is counted once, under the parent.
+        """
         records = list(records)
+        # Caches hold one entry per live transcript; a size cap would thrash
+        # because discovery visits every transcript in the same order.
+        live_keys = {
+            tuple(sorted(str(path) for path in _record_trace_paths(record) if path))
+            for record in records
+        }
+        live_paths = {path for key in live_keys for path in key}
+        for key in set(self._message_id_cache) - live_keys:
+            self._message_id_cache.pop(key, None)
+        for path in set(self._activity_cache) - live_paths:
+            self._activity_cache.pop(path, None)
+        for path in set(self._excluded_rows_cache) - live_paths:
+            self._excluded_rows_cache.pop(path, None)
+        prune_zeroed(live_paths)
         parents = list(range(len(records)))
 
         def find(index):
@@ -586,23 +930,126 @@ class ClaudeRuntimeAdapter:
             if left != right:
                 parents[right] = left
 
+        self._prefetch_lineage(records)
+        lineage = [self._record_lineage(record) for record in records]
         session_owner = {}
-        message_owner = {}
-        # Every discovery pass visits every record, so a size-capped cache
-        # evicts entries before they are reused once records outnumber the
-        # cap. Build this pass's cache privately and publish it whole: it holds
-        # exactly the current revisions, and concurrent passes never mutate or
-        # iterate a shared dict.
-        pass_cache = {}
+        message_holders = {}
         for index, record in enumerate(records):
             session_id = str(record.get("id") or "")
             if session_id:
                 previous = session_owner.setdefault(session_id, index)
                 union(index, previous)
-            for message_id in self._record_message_ids(record, pass_cache):
-                previous = message_owner.setdefault(message_id, index)
-                union(index, previous)
-        self._message_id_cache = pass_cache
+            for message_id in lineage[index][0]:
+                message_holders.setdefault(message_id, []).append(index)
+        for index, record in enumerate(records):
+            # Rewound desktop branches belong to the conversation they became.
+            current = str(record.get("desktop_rewound_into") or "")
+            if current in session_owner:
+                union(session_owner[current], index)
+        # A parent forked N times repeats one holder set per shared message.
+        overlapping = {
+            (left, right)
+            for holders in {tuple(h) for h in message_holders.values() if len(h) > 1}
+            for position, left in enumerate(holders)
+            for right in holders[position + 1:]
+        }
+
+        group_ids, group_path, group_paid, group_unpaid = {}, {}, {}, {}
+        for index, (message_ids, _sessions, _ts, paid, unpaid) in enumerate(lineage):
+            root = find(index)
+            group_ids[root] = group_ids.get(root, frozenset()) | message_ids
+            group_paid[root] = group_paid.get(root, frozenset()) | paid
+            group_unpaid[root] = group_unpaid.get(root, frozenset()) | unpaid
+            path = str(records[index].get("path") or "")
+            group_path[root] = min(group_path.get(root, path), path)
+
+        def merge(left, right):
+            union(left, right)
+            root = find(left)
+            other = right if root == left else left
+            for table in (group_ids, group_paid, group_unpaid):
+                table[root] = table[root] | table.pop(other)
+            group_path[root] = min(group_path[root], group_path.pop(other))
+            if other in exclusive:
+                exclusive.discard(other)
+                exclusive.add(root)
+
+        # A copy merges into the session that contains it only when every
+        # session containing it is one chain (copies, resumes), or when its
+        # zeroed usage marks exactly one of them as its original. A parent
+        # copied into two diverged forks stays its own session and owns their
+        # prefix. A group holding a message no other record holds is no copy.
+        exclusive = {
+            find(holders[0])
+            for holders in message_holders.values() if len(holders) == 1
+        }
+
+        changed = True
+        while changed:
+            changed = False
+            neighbours = {}
+            for left, right in overlapping:
+                left, right = find(left), find(right)
+                if left != right:
+                    neighbours.setdefault(left, set()).add(right)
+                    neighbours.setdefault(right, set()).add(left)
+            for root in sorted(neighbours, key=group_path.__getitem__):
+                if find(root) != root or root in exclusive:
+                    continue
+                supersets = sorted(
+                    {
+                        other for other in (find(item) for item in neighbours[root])
+                        if other != root and group_ids[root] <= group_ids[other]
+                    },
+                    key=lambda other: (len(group_ids[other]), group_path[other]),
+                )
+                if not supersets:
+                    continue
+                if all(
+                    group_ids[smaller] <= group_ids[larger]
+                    for smaller, larger in zip(supersets, supersets[1:])
+                ):
+                    merge(root, supersets[0])
+                    changed = True
+                    continue
+                originals = [
+                    other for other in supersets
+                    if group_unpaid[root] & group_paid[other]
+                ]
+                if len(originals) == 1:
+                    merge(root, originals[0])
+                    changed = True
+        forks = {
+            (min(left, right), max(left, right))
+            for left, right in (
+                (find(left), find(right)) for left, right in overlapping
+            )
+            if left != right
+        }
+        ids, sessions, members = {}, {}, {}
+        for index, (message_ids, row_sessions, _ts, _paid, _unpaid) in enumerate(lineage):
+            root = find(index)
+            ids[root] = ids.get(root, frozenset()) | message_ids
+            sessions[root] = sessions.get(root, frozenset()) | row_sessions
+            members.setdefault(root, []).append(index)
+        first_own, exclusive = {}, set()
+        for message_id, holders in message_holders.items():
+            roots = {find(index) for index in holders}
+            if len(roots) != 1:
+                continue
+            root = roots.pop()
+            exclusive.add(root)
+            ts = min(lineage[index][2].get(message_id) or 0 for index in holders)
+            if ts and ts < first_own.get(root, float("inf")):
+                first_own[root] = ts
+        ranks = self._fork_ranks(
+            records, forks, ids, sessions, members, first_own, exclusive,
+            group_paid, group_unpaid,
+        )
+        prefix_owners = {}
+        for left, right in forks:
+            owner, child = (left, right) if ranks[left] < ranks[right] else (right, left)
+            prefix_owners.setdefault(child, set()).add(owner)
 
         groups = {}
         order = []
@@ -614,6 +1061,7 @@ class ClaudeRuntimeAdapter:
             groups[key].append(record)
 
         result = []
+        group_paths = {}
         for group_id in order:
             candidates = groups[group_id]
 
@@ -628,6 +1076,7 @@ class ClaudeRuntimeAdapter:
                     signature = 0.0
                 return (
                     record.get("desktop_source_kind") != "agent",
+                    bool(record.get("desktop_rewound_into")),
                     -activity,
                     -signature,
                     str(record.get("path") or ""),
@@ -643,7 +1092,8 @@ class ClaudeRuntimeAdapter:
             )
             for candidate in ranked[1:]:
                 for field in (
-                    "client", "label", "desktop_session_id", "metadata_path",
+                    "client", "label", "desktop_session_id", "desktop_resume_id",
+                    "metadata_path",
                     "project", "title", "model",
                 ):
                     if not canonical.get(field) and candidate.get(field):
@@ -667,9 +1117,43 @@ class ClaudeRuntimeAdapter:
                 if path
             }))
             canonical["_trace_paths"] = physical_paths
+            canonical.update(rewind_fields(candidates, canonical.get("path")))
             if len(physical_paths) > 1:
                 canonical["_duplicate_paths"] = physical_paths
+            group_paths[group_id] = physical_paths
             result.append(canonical)
+        owners = {owner for found in prefix_owners.values() for owner in found}
+        for group_id, canonical in zip(order, result):
+            excluded = sorted({
+                path
+                for owner in prefix_owners.get(group_id, ())
+                for path in group_paths[owner]
+            } - set(group_paths[group_id]))
+            if excluded:
+                canonical["_excluded_trace_paths"] = tuple(excluded)
+            main_paths = sorted({
+                str(record.get("path") or "") for record in groups[group_id]
+            })
+            if excluded or len(main_paths) > 1 or group_id in owners:
+                # Work labels are stored by turn ordinal; any change in which
+                # transcripts make up this session must start a fresh identity.
+                digest = hashlib.sha256()
+                for part in (*main_paths, "\0owner" if group_id in owners else "",
+                             "\0exclude", *excluded):
+                    digest.update(part.encode("utf-8", "surrogatepass"))
+                    digest.update(b"\0")
+                canonical["_work_lineage"] = "lineage-" + digest.hexdigest()[:24]
+            if excluded or len(group_paths[group_id]) > 1:
+                canonical["lineage_revision"] = _group_lineage_revision(
+                    group_paths[group_id], excluded,
+                )
+            if canonical.get("_work_lineage"):
+                # The cached summary row carries the Work identity, so a parent
+                # that just gained a fork must be summarized again.
+                canonical["lineage_revision"] = (
+                    *(canonical.get("lineage_revision") or ()),
+                    "claude-work-v1", canonical["_work_lineage"],
+                )
         return tuple(result)
 
     def _legacy_records(self):
@@ -693,6 +1177,11 @@ class ClaudeRuntimeAdapter:
                 "label": desktop.get("label") or "Claude Code",
                 "id": session_id,
                 "desktop_session_id": desktop.get("desktop_session_id"),
+                "desktop_rewound_into": desktop.get("rewound_into"),
+                "desktop_rewind_rank": desktop.get("rewind_rank"),
+                "desktop_resume_id": (
+                    session_id if DESKTOP_RESUME_ID_RE.fullmatch(session_id) else None
+                ),
                 "session": os.path.basename(path),
                 "path": path,
                 "metadata_path": desktop.get("metadata_path"),
@@ -723,14 +1212,32 @@ class ClaudeRuntimeAdapter:
         sources = []
         for record in self._legacy_records():
             trace_paths = tuple(record.get("_trace_paths") or (record["path"],))
-            locator = (
-                SourceLocator(
+            excluded = tuple(record.get("_excluded_trace_paths") or ())
+            branches = tuple(record.get("_branch_paths") or ())
+            if branches:
+                locator = SourceLocator(
+                    "claude-jsonl-fork",
+                    json.dumps(
+                        {"paths": trace_paths, "exclude": excluded,
+                         "branches": branches},
+                        separators=(",", ":"),
+                    ),
+                )
+            elif excluded:
+                locator = SourceLocator(
+                    "claude-jsonl-fork",
+                    json.dumps(
+                        {"paths": trace_paths, "exclude": excluded},
+                        separators=(",", ":"),
+                    ),
+                )
+            elif len(trace_paths) > 1:
+                locator = SourceLocator(
                     "claude-jsonl-group",
                     json.dumps(trace_paths, separators=(",", ":")),
                 )
-                if len(trace_paths) > 1
-                else SourceLocator("jsonl", trace_paths[0])
-            )
+            else:
+                locator = SourceLocator("jsonl", trace_paths[0])
             sources.append(SessionSource(
                 runtime_id="claude",
                 client_id=record["client"],
@@ -743,6 +1250,7 @@ class ClaudeRuntimeAdapter:
                     trace_paths,
                     record.get("metadata_path") or "",
                     record.get("title") or "",
+                    excluded,
                 ),
                 model_ref=(
                     ModelRef("anthropic", record["model"])
@@ -770,38 +1278,123 @@ class ClaudeRuntimeAdapter:
         metadata_path = desktop.get("metadata_path") or (
             "" if isinstance(source, SessionSource) else source.get("metadata_path") or ""
         )
-        return self._source_revision(paths, metadata_path, title)
+        excluded = (
+            self._locator_paths(source.locator, "exclude")
+            if isinstance(source, SessionSource)
+            else tuple(source.get("_excluded_trace_paths") or ())
+        )
+        return self._source_revision(paths, metadata_path, title, excluded)
 
-    def load_rows(self, path):
+    @staticmethod
+    def _ordered_trace_paths(paths, main_path=""):
+        main_path = str(main_path or "")
+
+        def rank(path):
+            path = str(path)
+            depth = sum(1 for part in Path(path).parts if part == "subagents")
+            return (0 if path == main_path else 1, depth, path)
+
+        return tuple(sorted({str(path) for path in paths if path}, key=rank))
+
+    @staticmethod
+    def _row_digest(line):
+        return hashlib.sha256(
+            line.rstrip("\r\n").encode("utf-8", "surrogatepass")
+        ).digest()
+
+    def _excluded_rows(self, paths):
+        """Row UUIDs, assistant message IDs, and exact digests of UUID-less rows in ``paths``."""
+        uuids, messages, digests = set(), set(), set()
+        for item in paths:
+            signature = _file_signature(item)
+            cached = self._excluded_rows_cache.get(item)
+            if cached is None or cached[0] != signature:
+                file_uuids, file_messages, file_digests = set(), set(), set()
+                complete = True
+                try:
+                    with open(item, encoding="utf-8") as handle:
+                        for line in handle:
+                            if not line.strip():
+                                continue
+                            try:
+                                row = json.loads(line)
+                            except (TypeError, ValueError, json.JSONDecodeError):
+                                row = None
+                            uuid = row.get("uuid") if isinstance(row, dict) else None
+                            if uuid:
+                                file_uuids.add(str(uuid))
+                            else:
+                                file_digests.add(self._row_digest(line))
+                            message_id = _assistant_message_id(row)
+                            if message_id:
+                                file_messages.add(message_id)
+                except (OSError, UnicodeDecodeError):
+                    complete = False
+                cached = (
+                    signature, frozenset(file_uuids), frozenset(file_digests),
+                    frozenset(file_messages),
+                )
+                if complete:
+                    self._excluded_rows_cache[item] = cached
+            uuids.update(cached[1])
+            digests.update(cached[2])
+            messages.update(cached[3])
+        return uuids, messages, digests
+
+    def load_owned_rows(self, path, main_path="", excluded_paths=(), branches=()):
+        """Load exact-deduplicated rows while retaining private trace ownership.
+
+        Rows copied from ``excluded_paths`` (a fork parent's traces) are
+        skipped, so history copied into a fork is not counted twice. Copies
+        keep each row's ``uuid`` but may rewrite ``sessionId``. ``branches``
+        lists a rewound desktop conversation's main traces oldest first; see
+        ``claude_rewind``.
+        """
         paths = (
             tuple(path)
             if isinstance(path, (tuple, list))
             else (path,)
         )
+        if branches:
+            paths = branch_ordered_paths(paths, branches, self._ordered_trace_paths)
+        else:
+            paths = self._ordered_trace_paths(paths, main_path=main_path)
         rows = []
         corrupt = 0
         available = False
-        seen_rows = set()
+        excluded_uuids, excluded_messages, seen_rows = self._excluded_rows(
+            str(item) for item in (excluded_paths or ()) if item
+        )
+        carried = {}
         for item in paths:
+            copied = later_copies(item, branches, self._excluded_rows) if branches else ()
             try:
                 with open(item, encoding="utf-8") as handle:
                     available = True
                     for line in handle:
                         if not line.strip():
                             continue
-                        row_digest = hashlib.sha256(
-                            line.encode("utf-8", "surrogatepass")
-                        ).digest()
+                        row_digest = self._row_digest(line)
                         if row_digest in seen_rows:
                             continue
-                        seen_rows.add(row_digest)
                         try:
                             row = json.loads(line)
                         except (TypeError, ValueError, json.JSONDecodeError):
+                            seen_rows.add(row_digest)
                             corrupt += 1
                             continue
+                        if isinstance(row, dict) and (copied or carried) and copied_later(
+                            row, _assistant_message_id(row), copied, carried,
+                        ):
+                            continue
+                        seen_rows.add(row_digest)
+                        if (excluded_uuids or excluded_messages) and isinstance(row, dict) and (
+                            str(row.get("uuid") or "") in excluded_uuids
+                            or _assistant_message_id(row) in excluded_messages
+                        ):
+                            continue
                         if isinstance(row, dict):
-                            rows.append(row)
+                            rows.append((row, str(item)))
                         else:
                             corrupt += 1
             except OSError:
@@ -811,11 +1404,36 @@ class ClaudeRuntimeAdapter:
                     continue
         return tuple(rows), corrupt, available
 
-    def logical_messages(self, rows, timestamp_parser=None):
-        timestamp_parser = timestamp_parser or _timestamp
+    def load_rows(self, path, excluded_paths=(), branches=()):
+        rows, corrupt, available = self.load_owned_rows(
+            path, excluded_paths=excluded_paths, branches=branches,
+        )
+        return tuple(row for row, _owner in rows), corrupt, available
+
+    @staticmethod
+    def _logical_messages(rows, timestamp_parser, include_owner):
         by_id = {}
         order = []
-        for row in _without_zero_usage_synthetic_markers(rows):
+        block_keys = {}
+        for entry in rows:
+            if (
+                isinstance(entry, tuple) and len(entry) == 2
+                and isinstance(entry[0], dict)
+            ):
+                row, owner = entry
+            else:
+                row, owner = entry, None
+            if not isinstance(row, dict):
+                continue
+            if (
+                row.get("type") == "assistant"
+                and isinstance(row.get("message"), dict)
+                and _zero_usage_synthetic_marker(
+                    row["message"].get("model"),
+                    row["message"].get("usage"),
+                )
+            ):
+                continue
             if row.get("type") != "assistant":
                 continue
             message = row.get("message") if isinstance(row.get("message"), dict) else {}
@@ -835,15 +1453,26 @@ class ClaudeRuntimeAdapter:
                     "ts": timestamp_parser(row.get("timestamp")) or 0,
                     "last_ts": timestamp_parser(row.get("timestamp")) or 0,
                     "side": bool(row.get("isSidechain")),
+                    # Claude Code records a turn's reasoning effort as perTurnEffort (older builds: effort)
+                    # when the app offers the setting; unset stays unknown.
+                    "effort": turn_effort(row.get("perTurnEffort") or row.get("effort")),
                     "content": [],
+                    "_owner_path": owner,
                 }
                 by_id[logical_key] = logical
                 order.append(logical_key)
             content = message.get("content")
             if isinstance(content, list):
-                logical["content"].extend(
-                    block for block in content if isinstance(block, dict)
-                )
+                # Merged transcript copies repeat the same blocks under one message id.
+                seen = block_keys.setdefault(logical_key, set())
+                for block in content:
+                    if not isinstance(block, dict):
+                        continue
+                    key = _content_block_key(block)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    logical["content"].append(block)
             usage = message.get("usage") or {}
             output_tokens = _safe_int(usage.get("output_tokens"))
             current_output_tokens = _safe_int(
@@ -859,7 +1488,250 @@ class ClaudeRuntimeAdapter:
                 float(logical.get("last_ts") or 0),
                 timestamp_parser(row.get("timestamp")) or 0,
             )
-        return tuple(by_id[logical_key] for logical_key in order)
+        messages = tuple(by_id[logical_key] for logical_key in order)
+        if include_owner:
+            return messages
+        return tuple({
+            key: value for key, value in message.items()
+            if key != "_owner_path"
+        } for message in messages)
+
+    def logical_messages(self, rows, timestamp_parser=None):
+        timestamp_parser = timestamp_parser or _timestamp
+        return self._logical_messages(rows, timestamp_parser, False)
+
+    def owned_logical_messages(self, rows, timestamp_parser=None):
+        timestamp_parser = timestamp_parser or _timestamp
+        return self._logical_messages(rows, timestamp_parser, True)
+
+    @staticmethod
+    def _component_parent_path(path, known_paths):
+        path = Path(path)
+        if path.parent.name != "subagents":
+            return None
+        candidate = str(path.parent.parent) + ".jsonl"
+        return candidate if candidate in known_paths else None
+
+    def _component_layout(self, source, owned_messages):
+        """Return private path relationships and their canonical messages."""
+        main_path = str(source.get("path") or "")
+        paths = self._ordered_trace_paths(
+            source.get("_trace_paths") or (main_path,), main_path=main_path,
+        )
+        known_paths = set(paths)
+        # Earlier rewound branches are the same main thread as the current one.
+        main_paths = {main_path, *(source.get("_branch_paths") or ())}
+        resolved = {main_path: (None, 0)}
+        pending = [path for path in paths if path not in main_paths]
+        while pending:
+            progressed = False
+            for path in tuple(pending):
+                parent = self._component_parent_path(path, known_paths)
+                parent = main_path if parent in main_paths else parent
+                if parent not in resolved:
+                    continue
+                resolved[path] = (parent, resolved[parent][1] + 1)
+                pending.remove(path)
+                progressed = True
+            if not progressed:
+                break
+
+        messages_by_path = defaultdict(list)
+        for message in owned_messages:
+            owner = str(message.get("_owner_path") or "")
+            messages_by_path[owner if owner in resolved else main_path].append(message)
+        required = {main_path}
+        for path in messages_by_path:
+            current = path
+            while current in resolved and current not in required:
+                required.add(current)
+                current = resolved[current][0]
+
+        def agent_id(path):
+            if path == main_path:
+                return str(source.get("id") or "")
+            return claude_child_agent_id(source.get("id"), path)
+
+        layout = []
+        for path in sorted(required, key=lambda item: (resolved[item][1], item)):
+            parent_path, depth = resolved[path]
+            layout.append({
+                "id": agent_id(path),
+                "parent_id": agent_id(parent_path) if parent_path else None,
+                "depth": depth,
+                "path": path,
+                "messages": tuple(messages_by_path.get(path) or ()),
+            })
+        return tuple(layout)
+
+    def _legacy_agent_records(
+        self, source, owned_messages, owned_rows, summary, compat,
+        billing_channel="unknown",
+    ):
+        add_model_summary = compat["add_model_summary"]
+        claude_billing_supported = compat["claude_billing_supported"]
+        cost_of = compat["cost_of"]
+        price_for = compat["price_for"]
+        usage_tokens = compat["usage_tokens"]
+        claude_wait_samples = compat["claude_wait_samples"]
+        rows_by_path = defaultdict(list)
+        main_path = str(source.get("path") or "")
+        main_paths = set(source.get("_branch_paths") or ())
+        for row, owner_path in owned_rows:
+            owner_path = str(owner_path or main_path)
+            rows_by_path[main_path if owner_path in main_paths else owner_path].append(row)
+        records = []
+        for component in self._component_layout(source, owned_messages):
+            messages = component["messages"]
+            work_samples = claude_wait_samples(
+                tuple(rows_by_path.get(component["path"]) or ()),
+            )
+            component_cost = 0.0
+            component_tokens = 0
+            component_input = 0
+            component_output = 0
+            component_model_stats = {}
+            input_complete = True
+            output_complete = True
+            price_complete = True
+            first_ts = last_ts = None
+            model = source.get("model") or "unknown-model"
+            for message in messages:
+                usage = _with_thinking_observation(
+                    _normalized_usage(message.get("usage")),
+                    message.get("content"),
+                )
+                if not usage:
+                    continue
+                input_complete = input_complete and usage["input_available"]
+                output_complete = output_complete and usage["output_available"]
+                model = message.get("model") or model
+                _, missing = price_for(model, "claude", at=message.get("ts"))
+                priced = (
+                    not missing
+                    and usage["input_available"]
+                    and usage["output_available"]
+                    and usage["billing_available"]
+                    and claude_billing_supported(
+                        usage, model, at=message.get("ts"),
+                    )
+                )
+                price_complete = price_complete and _cost_coverage_complete(
+                    usage, priced,
+                )
+                cost = sum(
+                    cost_of(
+                        usage, model, "claude", at=message.get("ts"),
+                        channel=billing_channel,
+                    ).values()
+                ) if priced else 0.0
+                component_cost += cost
+                component_tokens += usage_tokens(usage)
+                input_count, output_count = add_model_summary(
+                    component_model_stats, model, usage, cost,
+                    cost_available=priced,
+                )
+                component_input += input_count
+                component_output += output_count
+                timestamp = float(message.get("ts") or 0)
+                if timestamp:
+                    first_ts = (
+                        timestamp if first_ts is None else min(first_ts, timestamp)
+                    )
+                message_last = float(message.get("last_ts") or timestamp or 0)
+                if message_last:
+                    last_ts = (
+                        message_last if last_ts is None else max(last_ts, message_last)
+                    )
+
+            cache_read = sum(
+                int(item.get("cache_read_tokens") or 0)
+                for item in component_model_stats.values()
+            )
+            cache_write = sum(
+                int(item.get("cache_write_tokens") or 0)
+                for item in component_model_stats.values()
+            )
+            reasoning = sum(
+                int(item.get("reasoning_tokens") or 0)
+                for item in component_model_stats.values()
+            )
+            terminal = bool(
+                messages and messages[-1].get("stop_reason") == "end_turn"
+            )
+            last_activity = last_ts or (
+                float(source.get("mtime") or 0) if component["depth"] == 0 else None
+            )
+            activity_state = (
+                "complete" if terminal
+                else "working" if last_activity and time.time() - last_activity <= 90
+                else "incomplete"
+            )
+            has_component_evidence = bool(messages)
+            tokens_available = (
+                input_complete and output_complete
+                if has_component_evidence else True
+            )
+            cost_available = price_complete if has_component_evidence else True
+            tool_calls = sum(
+                1 for message in messages
+                for block in message.get("content") or ()
+                if isinstance(block, dict)
+                and block.get("type") in ("tool_use", "server_tool_use")
+            )
+            records.append({
+                "id": component["id"],
+                "parent_id": component["parent_id"],
+                "session_id": (
+                    source.get("id") if component["depth"] == 0 else None
+                ),
+                "runtime": "claude",
+                "client": source.get("label") or "Claude",
+                "kind": "root" if component["depth"] == 0 else "spawned",
+                "depth": component["depth"],
+                "label": "",
+                **agent_identity(messages, component["path"], component["depth"], model),
+                "started_at": first_ts,
+                "ended_at": last_ts if terminal else None,
+                "last_activity_at": last_activity,
+                "activity_state": activity_state,
+                "input_tokens": component_input,
+                "output_tokens": component_output,
+                "cache_read_tokens": cache_read,
+                "cache_write_tokens": cache_write,
+                "reasoning_tokens": reasoning,
+                "tokens": component_tokens,
+                "tokens_available": tokens_available,
+                "cost": component_cost,
+                "cost_available": cost_available,
+                "executions": len(messages),
+                "attempts": len(messages),
+                "retries": 0,
+                "failed_attempts": 0,
+                "tool_calls": tool_calls,
+                "work_time_s": (
+                    sum(
+                        float(sample.get("duration_s") or 0)
+                        for sample in work_samples
+                    ) if work_samples else None
+                ),
+            })
+
+        reconciled = (
+            sum(record["tokens"] for record in records)
+            == int(summary.get("tokens") or 0)
+            and sum(record["input_tokens"] for record in records)
+            == int(summary.get("input_tokens") or 0)
+            and sum(record["output_tokens"] for record in records)
+            == int(summary.get("output_tokens") or 0)
+            and math.isclose(
+                sum(record["cost"] for record in records),
+                float(summary.get("cost") or 0),
+                rel_tol=1e-12,
+                abs_tol=1e-12,
+            )
+        )
+        return tuple(records) if reconciled else ()
 
     @staticmethod
     def _evidence(value, available):
@@ -874,7 +1746,9 @@ class ClaudeRuntimeAdapter:
         if source.runtime_id != "claude":
             raise ValueError("source belongs to another runtime")
         rows, corrupt, available = self.load_rows(
-            self._locator_paths(source.locator)
+            self._locator_paths(source.locator),
+            excluded_paths=self._locator_paths(source.locator, "exclude"),
+            branches=self._locator_paths(source.locator, "branches"),
         )
         if not available:
             return self._empty(source, detail, ("source_unavailable",))
@@ -1021,10 +1895,22 @@ class ClaudeRuntimeAdapter:
         usage_tokens = compat["usage_tokens"]
         user_prompt_preview = compat["user_prompt_preview"]
         paths = source.get("_trace_paths") or (source["path"],)
-        objs, _corrupt, _available = self.load_rows(paths)
+        owned_rows, _corrupt, _available = self.load_owned_rows(
+            paths, excluded_paths=source.get("_excluded_trace_paths") or (),
+            branches=source.get("_branch_paths") or (),
+        )
+        objs = tuple(row for row, _owner in owned_rows)
         if not objs:
             return None
         objs = _without_zero_usage_synthetic_markers(objs)
+        billing_channel = _billing_channel(compat, source, objs)
+        main_path = str(source.get("path") or "")
+        source = dict(source)
+        source["discount_channel"] = billing_channel
+        main_paths = {main_path, *(source.get("_branch_paths") or ())}
+        source["_loaded_skills"], source["_loaded_mcp_servers"] = _loaded_capabilities(
+            row for row, owner in owned_rows if not main_path or owner in main_paths
+        )
     
         msgs = self.logical_messages(objs, timestamp_parser=parse_iso)
         user_events = claude_user_events(objs)
@@ -1087,7 +1973,7 @@ class ClaudeRuntimeAdapter:
                 and claude_billing_supported(usage, model, at=ts)
             )
             coverage_complete = _cost_coverage_complete(usage, cost_available)
-            c = cost_of(usage, model, "claude", at=ts) if cost_available else {
+            c = cost_of(usage, model, "claude", at=ts, channel=billing_channel) if cost_available else {
                 "input": 0.0, "cache_write": 0.0,
                 "cache_read": 0.0, "output": 0.0, "server_tools": 0.0,
             }
@@ -1201,9 +2087,12 @@ class ClaudeRuntimeAdapter:
                                              native_type="user",
                                              native_subtype="tool_result"))
     
+            context_window = CLAUDE_CONTEXT_WINDOWS.get(str(model or "").lower())
+            context_pct = (in_tok / context_window) if context_window else None
             series.append({
                 "i": idx,
                 "in": in_tok,
+                "context_pct": context_pct,
                 "out": out_tok,
                 "cost": round(tc, 4),
                 "fresh_input": fresh_input_tokens,
@@ -1246,13 +2135,15 @@ class ClaudeRuntimeAdapter:
                            ),
                            "total": total},
                 "cost": round(tc, 6),
+                "discount_usd": round(float(getattr(c, "discount_usd", 0.0)), 6),
+                "pricing_channel": billing_channel,
                 "cost_breakdown": {k: round(v, 6) for k, v in c.items()},
                 "tools": tools,
                 "tool_count": len(tools),
                 "reasoning_tokens": reasoning_tokens,
                 "context_tokens": in_tok,
-                "context_window": None,
-                "context_pct": None,
+                "context_window": context_window,
+                "context_pct": context_pct,
                 "duration_ms": None,
                 "summary": f"Turn {idx}: {out_tok:,} out / {in_tok:,} in",
                 "user_message": user_input,
@@ -1299,20 +2190,31 @@ class ClaudeRuntimeAdapter:
                                 cache=has_executions and input_complete,
                             ))
         state["throughput"] = performance_summary(claude_performance_samples(objs), tot["output"])
+        state["latest_model"] = _main_thread_latest_model(
+            self.owned_logical_messages(owned_rows, timestamp_parser=parse_iso),
+            state.get("latest_model"),
+        )
         return state
 
     def summarize_legacy(self, source, objs=None):
         compat = self._require_compatibility()
+        owned_rows = None
         if objs is None:
-            objs, _corrupt, _available = self.load_rows(
-                source.get("_trace_paths") or (source.get("path") or "",)
+            owned_rows, _corrupt, _available = self.load_owned_rows(
+                source.get("_trace_paths") or (source.get("path") or "",),
+                main_path=source.get("path") or "",
+                excluded_paths=source.get("_excluded_trace_paths") or (),
+                branches=source.get("_branch_paths") or (),
             )
+            objs = tuple(row for row, _owner in owned_rows)
         objs = _without_zero_usage_synthetic_markers(objs)
+        billing_channel = _billing_channel(compat, source, objs)
         CURRENT_SESSION_CONTEXT_SAMPLES = compat["context_sample_limit"]
         add_model_daily = compat["add_model_daily"]
         add_model_summary = compat["add_model_summary"]
-        analyze_language_signals = compat["analyze_language_signals"]
-        attach_language_signals = compat["attach_language_signals"]
+        attach_provider_work_requests = compat["attach_provider_work_requests"]
+        claude_work_actions = compat["claude_work_actions"]
+        work_on = compat["work_insights_enabled"]()
         claude_human_text = compat["claude_human_text"]
         claude_performance_samples = compat["claude_performance_samples"]
         claude_tool_call_evidence = compat["claude_tool_call_evidence"]
@@ -1327,9 +2229,20 @@ class ClaudeRuntimeAdapter:
         summarize_tool_evidence = compat["summarize_tool_evidence"]
         summary_row = compat["summary_row"]
         usage_tokens = compat["usage_tokens"]
-        msgs = self.logical_messages(objs, timestamp_parser=parse_iso)
+        if owned_rows is None:
+            owned_rows = tuple(
+                (obj, str(source.get("path") or "")) for obj in objs
+            )
+        owned_msgs = self.owned_logical_messages(
+            owned_rows, timestamp_parser=parse_iso,
+        )
+        msgs = tuple({
+            key: value for key, value in message.items()
+            if key != "_owner_path"
+        } for message in owned_msgs)
         cost = 0.0
         tokens = 0
+        work_events = []
         first_ts = last_ts = None
         models = set()
         model_cost, model_tok = defaultdict(float), defaultdict(int)
@@ -1344,12 +2257,32 @@ class ClaudeRuntimeAdapter:
         primary_model = source.get("model") or "unknown-model"
         input_complete = True
         output_complete = True
-        for rec in msgs:
+        cache_tracker = CacheRequestTracker(
+            "claude", discount_price_list="anthropic", discount_channel=billing_channel,
+        )
+        # Anthropic times the cache from the request start: the user or tool-result row before a reply.
+        request_starts = sorted(
+            ts for ts in (
+                parse_iso(obj.get("timestamp"))
+                for obj, owner in owned_rows
+                if obj.get("type") == "user" and not obj.get("isSidechain")
+                and not _is_subagent_owner(owner)
+            ) if ts
+        )
+        for index, rec in enumerate(msgs):
             usage = _with_thinking_observation(
                 _normalized_usage(rec["usage"]), rec["content"]
             )
             if not usage:
                 continue
+            # Subagent requests use their own prefix; they never refresh the main thread's cache.
+            # Older builds wrote subagent rows inline, marked isSidechain.
+            if not rec.get("side") and not _is_subagent_owner(owned_msgs[index].get("_owner_path")):
+                position = bisect.bisect_right(request_starts, rec["ts"]) - 1
+                cache_tracker.observe(
+                    rec.get("last_ts") or rec["ts"], rec["model"], usage,
+                    start_ts=request_starts[position] if position >= 0 else rec["ts"],
+                )
             input_complete = input_complete and usage["input_available"]
             output_complete = output_complete and usage["output_available"]
             primary_model = rec["model"] or primary_model
@@ -1368,23 +2301,27 @@ class ClaudeRuntimeAdapter:
                 and claude_billing_supported(usage, rec["model"], at=rec["ts"])
             )
             coverage_complete = _cost_coverage_complete(usage, cost_available)
-            c = sum(cost_of(usage, rec["model"], "claude", at=rec["ts"]).values()) \
-                if cost_available else 0.0
+            priced = cost_of(usage, rec["model"], "claude", at=rec["ts"],
+                             channel=billing_channel) if cost_available else None
+            c = sum(priced.values()) if priced is not None else 0.0
+            discount = float(getattr(priced, "discount_usd", 0.0))
             approx = approx or not coverage_complete
             price_complete = price_complete and coverage_complete
             toks = usage_tokens(usage)
             cost += c
+            if work_on:
+                work_events.append((rec["ts"], c, rec["model"], rec.get("effort") or ""))
             tokens += toks
             models.add(rec["model"].replace("claude-", ""))
             model_cost[rec["model"]] += c
             model_tok[rec["model"]] += toks
             input_count, output_count = add_model_summary(
                 model_stats, rec["model"], usage, c,
-                cost_available=cost_available,
+                cost_available=cost_available, discount=discount,
             )
             add_model_daily(
                 model_daily, rec["model"], usage, c, rec["ts"],
-                cost_available=cost_available,
+                cost_available=cost_available, discount=discount,
             )
             input_tokens += input_count
             output_tokens += output_count
@@ -1440,8 +2377,22 @@ class ClaudeRuntimeAdapter:
                               output_tokens=has_messages and output_complete,
                               cache=has_messages and input_complete,
                           ),
-                          session_name=declared_title)
+                          session_name=declared_title,
+                          cache_request=cache_tracker.facts())
         row["primary_model"] = primary_model
+        row["latest_model"] = _main_thread_latest_model(
+            owned_msgs, latest_model(((rec["ts"], rec["model"]) for rec in msgs), primary_model),
+        )
+        main_turns = _main_thread_turns(owned_msgs)
+        row["main_models"] = own_models(main_turns)[1]
+        row["reasoning_effort"] = row.get("reasoning_effort") or dominant_effort(main_turns)
+        main_trace = str(source.get("path") or "")
+        branch = session_branch(
+            obj for obj, owner in owned_rows
+            if (not main_trace or owner == main_trace) and obj.get("isSidechain") is not True
+        )
+        if branch:
+            row["_branch"] = branch  # Dashboard-only: /logs projects it; "_" keeps it off every other surface.
         row["context"] = {
             "latest": latest_context,
             "window": None,
@@ -1450,11 +2401,29 @@ class ClaudeRuntimeAdapter:
         }
         row["_context_samples"] = context_samples[-CURRENT_SESSION_CONTEXT_SAMPLES:]
         row["terminal"] = bool(msgs and msgs[-1].get("stop_reason") == "end_turn")
-        signal_rollups, signal_events = analyze_language_signals(
-            "claude", objs, default_model=source.get("model") or "unknown-model"
+        attach_provider_work_requests(
+            row, "claude", objs, default_model=source.get("model") or "unknown-model",
+            events=work_events, actions=claude_work_actions(msgs) if work_on else (),
         )
-        attach_language_signals(row, signal_rollups, signal_events)
         row["_tool_evidence"] = summarize_tool_evidence(claude_tool_call_evidence(objs, msgs))
+        main_path = str(source.get("path") or "")
+        main_paths = {main_path, *(source.get("_branch_paths") or ())}
+        loaded_skills, loaded_servers = _loaded_capabilities(
+            obj for obj, owner in owned_rows if not main_path or owner in main_paths
+        )
+        row["capabilities"] = session_capabilities(
+            row["_tool_evidence"], loaded_skills, loaded_servers,
+        )
+        agent_records = self._legacy_agent_records(
+            source, owned_msgs, owned_rows, row, compat,
+            billing_channel=billing_channel,
+        )
+        if agent_records:
+            row["_agent_records"] = list(agent_records)
+        else:
+            row["_agent_breakdown_reason"] = "attribution_unreconciled"
+        if source.get("_work_lineage"):
+            row["_work_lineage"] = source["_work_lineage"]
         return row
 
     def deletion_plan(self, source):
@@ -1464,6 +2433,14 @@ class ClaudeRuntimeAdapter:
                 "Move this Claude session trace to Trash.",
                 (source.locator,),
             )
+        if isinstance(source, SessionSource) and source.locator.kind == "claude-jsonl-fork":
+            owned = self._locator_paths(source.locator)
+            if len(owned) == 1:
+                return DeletionPlan(
+                    DeletionDisposition.TRASH,
+                    "Move this Claude session trace to Trash.",
+                    (SourceLocator("jsonl", owned[0]),),
+                )
         return DeletionPlan.deny("Claude deletion requires one owned session trace.")
 
 

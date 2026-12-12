@@ -1,17 +1,134 @@
 #!/usr/bin/env python3
 """Linux StatusNotifier/AppIndicator companion for Token Meter."""
 import json
+import math
 import os
+import re
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from urllib.error import URLError
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
 
 BASE_URL = os.environ.get("TOKEN_METER_URL", "http://127.0.0.1:8722").rstrip("/")
 STATE_URL = BASE_URL + "/menubar"
 TOKENOMICS_URL = "https://www.splunk.com/en_us/products/tokenomics.html"
+API_TOKEN_PATH = os.path.expanduser(os.environ.get("TOKEN_METER_API_TOKEN", "~/.token-meter/api-token"))
+_API_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
+_OWNER_MODULE = None
+
+
+def read_api_token(path=None):
+    """The owner's 0600 API token; the server answers data requests only with it."""
+    try:
+        with open(path or API_TOKEN_PATH, encoding="ascii") as handle:
+            token = handle.read(256).strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return token if _API_TOKEN_RE.fullmatch(token) else None
+
+
+def server_listener_owned():
+    """True only when the listener on Token Meter's port runs under this account.
+
+    Loopback ports are shared by every local account; the token is never sent to
+    a listener another account started.
+    """
+    global _OWNER_MODULE
+    parts = urlsplit(BASE_URL)
+    if parts.hostname not in ("127.0.0.1", "localhost") or not parts.port:
+        return False
+    if _OWNER_MODULE is None:
+        import importlib.util
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            "token_meter", "platforms", "listener_owner.py")
+        try:
+            spec = importlib.util.spec_from_file_location("token_meter_listener_owner", path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        except (OSError, ImportError, AttributeError):
+            return False
+        _OWNER_MODULE = module
+    return _OWNER_MODULE.listener_owned_by_current_user("127.0.0.1", parts.port) is True
+
+
+def verified_token(path=None, owner_check=None):
+    token = read_api_token(path)
+    if token and (owner_check or server_listener_owned)():
+        return token
+    return None
+
+
+def auth_headers(headers=None, path=None, owner_check=None):
+    merged = dict(headers or {})
+    token = verified_token(path, owner_check)
+    if token:
+        merged["Authorization"] = "Bearer " + token
+    return merged
+
+
+def signed_in_url(url, path=None, owner_check=None):
+    """The /auth link that trades the token for the browser's session cookie."""
+    parts = urlsplit(url)
+    if parts.hostname not in ("127.0.0.1", "localhost"):
+        return url
+    token = verified_token(path, owner_check)
+    if not token:
+        return url
+    target = (parts.path or "/") + (("#" + parts.fragment) if parts.fragment else "")
+    return f"{parts.scheme}://{parts.netloc}/auth#t={token}&next={quote(target, safe='')}"
+
+
+def private_launcher(url, home=None):
+    """A 0600 redirect page in a private directory, so the token never appears in argv.
+
+    The directory sits directly in the home folder, not /tmp or a dot-folder, because
+    snap and Flatpak browsers cannot read the host /tmp or hidden home folders.
+    """
+    base = home or os.path.expanduser("~")
+    try:
+        directory = tempfile.mkdtemp(prefix="token-meter-open-", dir=base)
+    except OSError:
+        directory = tempfile.mkdtemp(prefix="token-meter-open-")
+    page = os.path.join(directory, "open.html")
+    descriptor = os.open(page, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        handle.write('<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer">'
+                     "<script>location.replace(" + json.dumps(url) + ")</script>")
+    return directory, page
+
+
+def sweep_stale_launchers(home=None, max_age=300.0):
+    """Remove sign-in pages a previous tray left behind when it quit before cleanup."""
+    base = home or os.path.expanduser("~")
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return
+    for name in names:
+        directory = os.path.join(base, name)
+        if not name.startswith("token-meter-open-") or os.path.islink(directory):
+            continue
+        try:
+            if os.stat(directory).st_uid == os.getuid() and time.time() - os.stat(directory).st_mtime > max_age:
+                remove_launcher(directory)
+        except OSError:
+            continue
+
+
+def remove_launcher(directory):
+    for name in ("open.html",):
+        try:
+            os.unlink(os.path.join(directory, name))
+        except OSError:
+            pass
+    try:
+        os.rmdir(directory)
+    except OSError:
+        pass
 CONFIG_HOME = os.path.expanduser(os.environ.get("XDG_CONFIG_HOME", "~/.config"))
 STATE_PATH = os.path.join(CONFIG_HOME, "token-meter", "tray.json")
 MAX_RECENT_SESSIONS = 10
@@ -33,17 +150,44 @@ TITLE_METRICS = (
     ("today_spend", "Today spend"),
 )
 DEFAULT_TITLE_METRICS = ("cost", "speed", "today_spend")
+STATUS_DISPLAY_MODES = (
+    ("automatic", "Automatic"),
+    ("text", "Cost + speed text"),
+    ("icon", "Icon only"),
+)
 QUOTA_THRESHOLDS = (80, 90, 95)
 DEFAULT_STATE = {
     "pinned_session": None,
     "selected_tab": "run",
     "title_metrics": list(DEFAULT_TITLE_METRICS),
-    "quota_alerts_enabled": True,
-    "quota_alert_threshold": 80,
-    "quota_notification_states": {},
-    "budget_notification_states": {},
-    "budget_exceeded_notification_months": [],
+    "status_display_mode": "automatic",
 }
+NOTIFICATION_CONSUMER = "token-meter-tray"
+MAX_NOTIFICATIONS_PER_POLL = 5
+# Claims run on the GTK main loop; keep a stalled server from freezing the menu.
+NOTIFICATION_POST_TIMEOUT_S = 2
+# Notification decisions moved to the server; these keys are read once to migrate and then dropped.
+LEGACY_NOTIFICATION_KEYS = (
+    "quota_alerts_enabled", "quota_alert_threshold", "quota_notification_states",
+    "budget_notification_states", "budget_exceeded_notification_months",
+    "quota_observation_established",
+)
+
+
+def normalize_status_display_mode(value):
+    if isinstance(value, str) and value in {mode for mode, _label in STATUS_DISPLAY_MODES}:
+        return value
+    return "automatic"
+
+
+def desktop_is_kde(value):
+    return "kde" in {part.strip().lower() for part in str(value or "").split(":")}
+
+
+def status_display_label(title, mode):
+    # AppIndicator has no reliable screen-width signal; Automatic preserves
+    # the existing Linux text label, while Icon only explicitly hides it.
+    return "" if normalize_status_display_mode(mode) == "icon" else str(title or "")
 
 
 def metric_available(availability, metric):
@@ -73,6 +217,83 @@ def money(value):
     if abs(value) >= 1:
         return f"${value:.2f}"
     return f"${value:.3f}"
+
+
+def cache_countdown_label(window, now=None):
+    if not isinstance(window, dict) or window.get("basis") not in ("recorded", "documented"):
+        return "Cache timer: unavailable"
+    try:
+        anchor, duration = float(window["anchor_ts"]), float(window["window_s"])
+        if not math.isfinite(anchor) or not math.isfinite(duration) or anchor <= 0 or duration <= 0:
+            raise ValueError
+        maximum = window.get("max_window_s")
+        maximum = float(maximum) if maximum is not None else None
+        if maximum is not None and (not math.isfinite(maximum) or maximum < duration):
+            maximum = None
+    except (KeyError, TypeError, ValueError):
+        return "Cache timer: unavailable"
+    elapsed = max(0, (time.time() if now is None else now) - anchor)
+    left = duration - elapsed
+    estimated = window["basis"] == "documented"
+    if left > 0:
+        seconds = math.ceil(left)
+        clock = f"{(seconds + 30) // 60}m" if seconds >= 600 else f"{seconds // 60}:{seconds % 60:02d}"
+        status = f"{'about ' if estimated else ''}{clock} left"
+    elif maximum is None or maximum > elapsed or (estimated and maximum > duration):
+        status = "may have expired"
+    else:
+        status = "likely expired" if estimated else "expired"
+    delta = window.get("cold_cost_delta")
+    if isinstance(delta, (int, float)) and not isinstance(delta, bool) and math.isfinite(delta) and delta >= 0:
+        cost = f"estimated extra cold cost {money(delta)}"
+    else:
+        cost = "cold cost unavailable"
+    return f"Cache timer: {status} · {cost}"
+
+
+GOAL_METRIC_LABELS = {
+    "tokens": "Tokens",
+    "spend": "Spend", "output_per_dollar": "Output/$", "cost_per_1k_lines": "$/1K lines",
+    "context_load": "Context", "reasoning_ratio": "Reasoning", "frontier_share": "Frontier",
+}
+GOAL_STATUS_LABELS = {
+    "on_track": "On track", "at_risk": "At risk", "met": "Met", "missed": "Missed",
+    "no_result": "No result", "ended": "Ended",
+}
+
+
+def goal_value(metric, value):
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return "--"
+    if metric == "spend":
+        return money(value)
+    if metric == "tokens":
+        return compact_number(value)
+    if metric == "output_per_dollar":
+        return f"{value / 1000:.1f}K" if value >= 1000 else f"{value:.0f}"
+    if metric == "cost_per_1k_lines":
+        return money(value)
+    if metric == "context_load":
+        return f"{value:.2f}x"
+    return f"{value:.1f}%"
+
+
+def goal_menu_title(goal):
+    """Same compact numeric label as the macOS companion; no titles or project names."""
+    metric = str(goal.get("metric") or "")
+    kind = goal.get("scope_kind")
+    agent = str(goal.get("agent") or "Agent")
+    try:
+        count = min(32, max(0, int(goal.get("model_count") or 0)))
+    except (ValueError, TypeError, OverflowError):
+        count = 0
+    scope = ("OpenCode" if agent == "opencode" else agent.capitalize()) if kind == "agent" else (
+        str(goal.get("model") or "Model")[:60] if kind == "model" else
+        f"{count} models" if kind == "models" and count else "Models" if kind == "models" else "All")
+    sign = "≤" if goal.get("comparison") != "at_least" else "≥"
+    status = GOAL_STATUS_LABELS.get(goal.get("status"), "No result")
+    return (f"{scope} {GOAL_METRIC_LABELS.get(metric, metric)}: {goal_value(metric, goal.get('value'))} / "
+            f"{sign}{goal_value(metric, goal.get('target'))} · {status}")
 
 
 def compact_scaled(value, suffix):
@@ -472,149 +693,116 @@ def tray_status_title(state, title_metrics, providers, budget, offline=False):
     return base
 
 
-def evaluate_quota_notifications(providers, settings, *, established):
-    states = dict(settings.get("quota_notification_states") or {})
-    enabled = bool(settings.get("quota_alerts_enabled", True))
-    threshold = int(settings.get("quota_alert_threshold") or 80)
-    notifications = []
-    observed_fresh = False
-    for provider in providers or []:
-        if not provider_is_fresh(provider):
+def tray_status_tooltip(state, title_metrics, providers, budget, offline=False):
+    if offline:
+        return "Token Meter · Server offline"
+    labels = snapshot_labels(state)
+    today_spend = state.get("today_spend") or {}
+    today_spend_value = (
+        f"{money(today_spend.get('total_cost'))}"
+        f"{' est' if today_spend.get('estimated') else ''}"
+        if today_spend.get("available") else "--"
+    )
+    descriptions = {
+        "cost": ("Current session cost", labels["cost_label"]),
+        "speed": ("Output speed", labels["output_speed_label"]),
+        "context": ("Current session context", labels["context_label"]),
+        "model": ("Current session model", labels["model"]),
+        "today_spend": ("Today's spend across sessions", today_spend_value),
+    }
+    parts = []
+    for metric, _label in TITLE_METRICS:
+        if metric not in title_metrics:
             continue
-        observed_fresh = True
-        provider_id = str(provider.get("id") or "")
-        provider_label = provider.get("label") or provider_id.title()
-        for window in provider.get("windows") or []:
-            if not isinstance(window, dict) or window.get("used_percent") is None:
-                continue
-            window_id = str(window.get("id") or "")
-            key = f"{provider_id}:{window_id}"
-            used = float(window["used_percent"])
-            reset_at = window.get("reset_at")
-            previous = states.get(key) or {
-                "last_used_percent": used,
-                "reset_at": reset_at,
-                "fired_thresholds": [],
-            }
-            fired = set(previous.get("fired_thresholds") or [])
-            old_reset = previous.get("reset_at")
-            reset_advanced = (
-                old_reset is not None and reset_at is not None
-                and float(reset_at) > float(old_reset) + 60
-            )
-            if reset_advanced:
-                if (
-                    enabled and established
-                    and float(previous.get("last_used_percent") or 0) >= threshold
-                    and used < threshold
-                ):
-                    notifications.append((
-                        f"{provider_label} quota reset",
-                        f"{window.get('label') or 'Quota'} is back to {percentage(used)} used.",
-                    ))
-                fired = set()
-            elif enabled and established:
-                crossed = [
-                    value for value in sorted(set([threshold, 95, 100]))
-                    if float(previous.get("last_used_percent") or 0) < value <= used
-                    and value not in fired
-                ]
-                if crossed:
-                    hit = max(crossed)
-                    severity = (
-                        "exhausted" if hit >= 100 else
-                        "critical" if hit >= 95 else "warning"
-                    )
-                    notifications.append((
-                        f"{provider_label} quota {severity}",
-                        f"{window.get('label') or 'Quota'} reached {percentage(used)} used; "
-                        f"{reset_label(reset_at)}.",
-                    ))
-                    fired.update(crossed)
-            states[key] = {
-                "last_used_percent": used,
-                "reset_at": reset_at,
-                "fired_thresholds": sorted(fired),
-            }
-    settings["quota_notification_states"] = states
-    settings["quota_observation_established"] = bool(observed_fresh or established)
-    return notifications
+        if metric == "limits":
+            limits = limits_status_title(providers)
+            if limits:
+                parts.append(f"Provider limits: {limits}")
+            continue
+        description, value = descriptions[metric]
+        parts.append(f"{description}: {value}")
+    if not parts:
+        parts.append("Token Meter")
+    if budget_any_exceeded(budget):
+        parts.insert(0, "Monthly budget exceeded")
+    return "\n".join(parts)
 
 
-def evaluate_budget_notifications(budget, settings):
-    if not budget or not budget.get("configured"):
+def parse_notification_feed(value):
+    """Read the server's v1 notification feed; anything else means no notifications."""
+    if not isinstance(value, dict) or value.get("schema_version") != 1:
+        return None
+    prefs = value.get("prefs") if isinstance(value.get("prefs"), dict) else {}
+    actions = value.get("actions") if isinstance(value.get("actions"), dict) else {}
+    threshold = prefs.get("quota_threshold")
+    events = []
+    for row in value.get("events") or []:
+        if not isinstance(row, dict):
+            continue
+        if not all(isinstance(row.get(key), str) and row.get(key) for key in ("id", "title", "body")):
+            continue
+        created = row.get("created_at")
+        events.append({
+            "id": row["id"], "title": row["title"], "body": row["body"],
+            "link": row.get("link") if isinstance(row.get("link"), str) else "",
+            "created_at": float(created) if isinstance(created, (int, float)) else 0.0,
+            "claimable": row.get("claimable") is True,
+        })
+    return {
+        "events": events,
+        "prefs_source": str(prefs.get("source") or "default"),
+        "quota_alerts": prefs.get("quota_alerts") is not False,
+        "quota_threshold": threshold if threshold in QUOTA_THRESHOLDS else 80,
+        "token": str(actions.get("token") or ""),
+    }
+
+
+def deliverable_notifications(feed):
+    """Claimable events, oldest first, a few per poll so a backlog never floods the desktop."""
+    if not feed:
         return []
-    notifications = []
-    month = budget["month"]
-    exceeded_months = set(settings.get("budget_exceeded_notification_months") or [])
-    if (
-        budget.get("native_notifications")
-        and float(budget.get("percent") or 0) >= 100
-        and month not in exceeded_months
-    ):
-        prefix = "At least " if budget.get("lower_bound") else ""
-        notifications.append((
-            "Overall monthly budget exceeded",
-            f"{prefix}{money(budget['spend'])} of {money(budget['budget'])} "
-            f"recorded for {month} ({int(round(budget['percent']))}% used).",
-        ))
-        exceeded_months.add(month)
-        settings["budget_exceeded_notification_months"] = sorted(exceeded_months)
-    states = dict(settings.get("budget_notification_states") or {})
-    for scope in budget.get("scopes") or []:
-        scope_id = scope["id"]
-        previous = states.get(scope_id)
-        if not previous or previous.get("month") != month:
-            states[scope_id] = {
-                "month": month,
-                "last_percent": float(scope.get("percent") or 0),
-                "fired_thresholds": [
-                    value for value in budget.get("thresholds") or []
-                    if float(scope.get("percent") or 0) >= value
-                ],
-            }
-            continue
-        if budget.get("native_notifications"):
-            crossed = [
-                value for value in budget.get("thresholds") or []
-                if float(previous.get("last_percent") or 0) < value
-                <= float(scope.get("percent") or 0)
-                and value not in set(previous.get("fired_thresholds") or [])
-            ]
-            overall_already = (
-                scope_id == "overall"
-                and float(budget.get("percent") or 0) >= 100
-                and month in exceeded_months
-            )
-            if crossed and not overall_already:
-                hit = max(crossed)
-                prefix = "At least " if budget.get("lower_bound") else ""
-                if scope_id == "overall":
-                    body = (
-                        f"{prefix}{money(budget['spend'])} of {money(budget['budget'])} "
-                        f"recorded for {month}."
-                    )
-                else:
-                    body = (
-                        f"{scope['label']} reached {int(round(scope['percent']))}% "
-                        "of its allocation."
-                    )
-                notifications.append((
-                    f"{scope['label']} monthly budget reached {hit}%",
-                    body,
-                ))
-            fired = set(previous.get("fired_thresholds") or [])
-            fired.update(crossed)
-            previous["fired_thresholds"] = sorted(fired)
-        previous["last_percent"] = float(scope.get("percent") or 0)
-        states[scope_id] = previous
-    settings["budget_notification_states"] = states
-    return notifications
+    pending = sorted((e for e in feed["events"] if e["claimable"]), key=lambda e: e["created_at"])
+    return pending[:MAX_NOTIFICATIONS_PER_POLL]
 
 
-def deliver_notification(title, body):
-    if os.environ.get("TOKEN_METER_TRAY_SMOKE") == "1":
-        return
+def post_json(path, body, token):
+    """POST to the local server with the action token; returns (ok, response object)."""
+    data = json.dumps(body).encode("utf-8")
+    request = Request(BASE_URL + path, data=data, method="POST", headers=auth_headers({
+        "Content-Type": "application/json", "X-Token-Meter-Action": token,
+    }))
+    try:
+        with urlopen(request, timeout=NOTIFICATION_POST_TIMEOUT_S) as response:
+            payload = json.load(response)
+            return 200 <= response.status < 300, payload if isinstance(payload, dict) else {}
+    except (OSError, ValueError, URLError):
+        return False, {}
+
+
+def notification_session_url(link):
+    if not isinstance(link, str) or not link.startswith("/sessions/"):
+        return None
+    session = link[len("/sessions/"):]
+    if (not session or len(session) > 240 or session in (".", "..")
+            or session != session.strip() or any(ord(c) < 32 or c in "/\\?#%" for c in session)):
+        return None
+    return BASE_URL + "/sessions/" + quote(session, safe="")
+
+
+def _deliver_notification(title, body, link, opener):
+    url = notification_session_url(link)
+    if url:
+        try:
+            result = subprocess.run(["notify-send", "--action=open=Open session", "--", title, body],
+                                    capture_output=True, text=True, timeout=120, check=False)
+            if result.returncode == 0:
+                if result.stdout.strip() == "open":
+                    opener(url)
+                return
+        except subprocess.TimeoutExpired:
+            return  # The notification was sent; waiting for a click timed out.
+        except OSError:
+            pass
     try:
         subprocess.Popen(
             ["notify-send", title, body],
@@ -624,6 +812,13 @@ def deliver_notification(title, body):
         )
     except OSError:
         pass
+
+
+def deliver_notification(title, body, link="", opener=None):
+    if os.environ.get("TOKEN_METER_TRAY_SMOKE") == "1":
+        return
+    thread = threading.Thread(target=_deliver_notification, args=(title, body, link, opener), daemon=True)
+    thread.start()
 
 
 def dashboard_url(panel, pinned_session=None, include_pinned_session=True):
@@ -642,11 +837,163 @@ try:
     except (ValueError, ImportError):
         gi.require_version("AppIndicator3", "0.1")
         from gi.repository import AppIndicator3 as AppIndicator
-    from gi.repository import GLib, Gtk
+    from gi.repository import Gio, GLib, Gtk
     GTK_AVAILABLE = True
 except (ImportError, ValueError):
     AppIndicator = None
-    GLib = Gtk = None
+    Gio = GLib = Gtk = None
+
+
+_SNI_XML = '<node><interface name="org.kde.StatusNotifierItem">' + "".join(
+    f'<method name="{name}"><arg type="i" direction="in"/><arg type="{kind}" direction="in"/></method>'
+    for name, kind in (("Activate", "i"), ("SecondaryActivate", "i"), ("ContextMenu", "i"), ("Scroll", "s"))
+) + "".join(
+    f'<property name="{name}" type="{kind}" access="read"/>'
+    for kind, names in (
+        ("s", "Category Id Title Status IconName AttentionIconName OverlayIconName XAyatanaLabel XAyatanaLabelGuide"),
+        ("a(iiay)", "IconPixmap AttentionIconPixmap OverlayIconPixmap"),
+        ("(sa(iiay)ss)", "ToolTip"), ("b", "ItemIsMenu"), ("o", "Menu"),
+    ) for name in names.split()
+) + """<signal name="NewTitle"/><signal name="NewToolTip"/>
+<signal name="XAyatanaNewLabel"><arg type="s"/><arg type="s"/></signal>
+</interface></node>"""
+
+
+class TooltipIndicator:
+    """StatusNotifier facade that adds ToolTip while reusing Ayatana's menu."""
+    path = "/org/token_meter/StatusNotifierItem"
+    interface = "org.kde.StatusNotifierItem"
+    menu_path = "/org/ayatana/NotificationItem/token_meter/Menu"
+
+    def __init__(self, indicator):
+        self.indicator = indicator
+        self.title, self.label, self.guide = "Token Meter", "", ""
+        self.connection = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        node = Gio.DBusNodeInfo.new_for_xml(_SNI_XML)
+        self.registration = self.connection.register_object(
+            self.path, node.interfaces[0], self._method, self._property, None)
+        self.watch = Gio.bus_watch_name_on_connection(
+            self.connection, "org.kde.StatusNotifierWatcher", Gio.BusNameWatcherFlags.NONE,
+            self._watcher_appeared, self._watcher_vanished)
+
+    def _watcher_appeared(self, connection, _name, _owner):
+        try:
+            connection.call_sync("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher",
+                "org.kde.StatusNotifierWatcher", "RegisterStatusNotifierItem",
+                GLib.Variant("(s)", (self.path,)), None, Gio.DBusCallFlags.NONE, 3000, None)
+            self.indicator.set_status(AppIndicator.IndicatorStatus.PASSIVE)
+        except GLib.Error:
+            self.indicator.set_status(AppIndicator.IndicatorStatus.ACTIVE)
+
+    def _watcher_vanished(self, *_args):
+        self.indicator.set_status(AppIndicator.IndicatorStatus.ACTIVE)
+
+    def _method(self, _connection, _sender, _path, _interface, _method, _params, invocation):
+        invocation.return_value(None)
+
+    def _property(self, _connection, _sender, _path, _interface, name):
+        properties = {
+            "Category": ("s", "ApplicationStatus"), "Id": ("s", "token-meter"),
+            "Title": ("s", "Token Meter"), "Status": ("s", "Active"),
+            "IconName": ("s", "utilities-system-monitor"), "AttentionIconName": ("s", ""),
+            "OverlayIconName": ("s", ""), "IconPixmap": ("a(iiay)", []),
+            "AttentionIconPixmap": ("a(iiay)", []), "OverlayIconPixmap": ("a(iiay)", []),
+            "ToolTip": ("(sa(iiay)ss)", ("utilities-system-monitor", [], "Token Meter", self.title)),
+            "ItemIsMenu": ("b", True), "Menu": ("o", self.menu_path),
+            "XAyatanaLabel": ("s", self.label), "XAyatanaLabelGuide": ("s", self.guide),
+        }
+        signature, value = properties[name]
+        return GLib.Variant(signature, value)
+
+    def _signal(self, name, value=None):
+        self.connection.emit_signal(None, self.path, self.interface, name, value)
+
+    def set_title(self, title):
+        self.title = title
+        self.indicator.set_title(title)
+        self._signal("NewToolTip")
+
+    def set_label(self, label, guide):
+        self.label, self.guide = label, guide
+        self.indicator.set_label(label, guide)
+        self._signal("XAyatanaNewLabel", GLib.Variant("(ss)", (label, guide)))
+
+
+class DesktopNotifications:
+    """Deliver session actions over the desktop notification protocol."""
+    name = "org.freedesktop.Notifications"
+    path = "/org/freedesktop/Notifications"
+
+    def __init__(self):
+        self.connection = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.actions = {}
+        self.generation = 0
+        for signal, callback in (("ActionInvoked", self._action), ("NotificationClosed", self._closed)):
+            self.connection.signal_subscribe(self.name, self.name, signal, self.path, None,
+                                             Gio.DBusSignalFlags.NONE, callback)
+        self.connection.signal_subscribe("org.freedesktop.DBus", "org.freedesktop.DBus",
+            "NameOwnerChanged", "/org/freedesktop/DBus", self.name,
+            Gio.DBusSignalFlags.NONE, self._owner_changed)
+
+    def _owner_changed(self, _connection, _sender, _path, _interface, _signal, params):
+        _name, old_owner, _new_owner = params.unpack()
+        if old_owner:
+            self.generation += 1
+            self.actions.clear()
+
+    def _action(self, _connection, _sender, _path, _interface, _signal, params):
+        notification_id, action = params.unpack()
+        if action == "open":
+            target = self.actions.pop(notification_id, None)
+            if target:
+                target[1](target[0])
+
+    def _closed(self, _connection, _sender, _path, _interface, _signal, params):
+        notification_id, _reason = params.unpack()
+        self.actions.pop(notification_id, None)
+
+    def show(self, title, body, link, opener):
+        if os.environ.get("TOKEN_METER_TRAY_SMOKE") == "1":
+            return
+        url = notification_session_url(link)
+        if not url or not opener:
+            deliver_notification(title, body)
+            return
+        self.connection.call(self.name, self.path, self.name, "GetCapabilities", None,
+            GLib.VariantType.new("(as)"), Gio.DBusCallFlags.NONE, 3000, None,
+            self._capabilities, (title, body, url, opener, self.generation))
+
+    def _capabilities(self, connection, result, context):
+        title, body, url, opener, generation = context
+        if generation != self.generation:
+            deliver_notification(title, body)
+            return
+        try:
+            capabilities = connection.call_finish(result).unpack()[0]
+        except GLib.Error:
+            deliver_notification(title, body)
+            return
+        actions = ["open", "Open session"] if "actions" in capabilities else []
+        params = GLib.Variant("(susssasa{sv}i)",
+                              ("Token Meter", 0, "", title, body, actions, {}, -1))
+        connection.call(self.name, self.path, self.name, "Notify", params,
+            GLib.VariantType.new("(u)"), Gio.DBusCallFlags.NONE, 3000, None,
+            self._notified, (title, body, (url, opener) if actions else None, generation))
+
+    def _notified(self, connection, result, context):
+        title, body, target, generation = context
+        try:
+            notification_id = connection.call_finish(result).unpack()[0]
+        except GLib.Error as exc:
+            if Gio.DBusError.is_remote_error(exc):
+                deliver_notification(title, body)
+            # A timed-out call may already have displayed the notification;
+            # do not risk showing a duplicate.
+            return
+        if target and generation == self.generation:
+            if len(self.actions) >= 128:
+                self.actions.pop(next(iter(self.actions)))
+            self.actions[notification_id] = target
 
 
 def gtk_requirements_message():
@@ -666,17 +1013,22 @@ class TokenMeterTray:
         self.pinned_session = self.settings.get("pinned_session")
         self.selected_tab = self.settings.get("selected_tab") or "run"
         self.title_metrics = set(self.settings.get("title_metrics") or DEFAULT_TITLE_METRICS)
-        self.quota_alerts_enabled = bool(self.settings.get("quota_alerts_enabled", True))
-        self.quota_alert_threshold = int(self.settings.get("quota_alert_threshold") or 80)
-        self.quota_observation_established = bool(
-            self.settings.get("quota_observation_established")
+        self.status_display_mode = normalize_status_display_mode(
+            self.settings.get("status_display_mode")
         )
+        self.notification_feed = None
+        self.legacy_notification_prefs_handled = False
         self.snapshot = {}
         self.monthly_budget = None
+        self.goals = {}
         self.provider_quotas = []
         self.error = "Waiting for Token Meter"
         self.menu_open = False
         self.pending_refresh = False
+        try:
+            self.desktop_notifications = DesktopNotifications()
+        except (GLib.Error, TypeError, AttributeError):
+            self.desktop_notifications = None
         self.indicator = AppIndicator.Indicator.new(
             "token-meter", "utilities-system-monitor",
             AppIndicator.IndicatorCategory.APPLICATION_STATUS,
@@ -703,7 +1055,7 @@ class TokenMeterTray:
             key: self._metric_item("")
             for key in (
                 "model", "cost", "context", "output_speed", "tokens",
-                "cache", "last_execution", "monthly_budget",
+                "cache", "cache_timer", "last_execution", "monthly_budget",
             )
         }
         self.sessions_separator = Gtk.SeparatorMenuItem()
@@ -775,6 +1127,20 @@ class TokenMeterTray:
         self.budgets_menu.append(self.budget_separator)
         for item in self.budget_scope_items:
             self.budgets_menu.append(item)
+        self.goals_item, self.goals_menu = self._submenu_item("Goals")
+        self.goal_empty_item = self._metric_item("Goals are loading")
+        self.goal_rows = [
+            self._action_item("", lambda *_: self.open_url("#efficiency-goals", include_pinned_session=False))
+            for _ in range(4)
+        ]
+        self.goal_open_item = self._action_item(
+            "Open goals", lambda *_: self.open_url("#efficiency-goals", include_pinned_session=False),
+        )
+        self.goals_menu.append(self.goal_empty_item)
+        for item in self.goal_rows:
+            self.goals_menu.append(item)
+        self.goals_menu.append(Gtk.SeparatorMenuItem())
+        self.goals_menu.append(self.goal_open_item)
         self.settings_item, self.settings_menu = self._submenu_item("Settings")
         self.open_settings_item = self._action_item(
             "Open Settings",
@@ -797,6 +1163,18 @@ class TokenMeterTray:
             self.title_metrics_menu.append(item)
         self.title_metrics_item.set_submenu(self.title_metrics_menu)
         self.settings_menu.append(self.title_metrics_item)
+        self.display_mode_item, self.display_mode_menu = self._submenu_item("Menu bar display")
+        self.display_mode_items = {}
+        display_mode_group = None
+        for mode, label in STATUS_DISPLAY_MODES:
+            item = Gtk.RadioMenuItem.new_with_label_from_widget(display_mode_group, label)
+            display_mode_group = item
+            item.token_meter_status_display_mode = mode
+            item.connect("toggled", self._on_display_mode_toggled)
+            self.display_mode_items[mode] = item
+            self.display_mode_menu.append(item)
+        self.display_mode_item.set_submenu(self.display_mode_menu)
+        self.settings_menu.append(self.display_mode_item)
         self.quota_alerts_item = Gtk.CheckMenuItem(label="Quota notifications")
         self.quota_alerts_item.connect("toggled", self._on_quota_alerts_toggled)
         self.settings_menu.append(self.quota_alerts_item)
@@ -820,8 +1198,27 @@ class TokenMeterTray:
         self.quit_item = self._action_item("Quit Token Meter Tray", lambda *_: Gtk.main_quit())
         self._assemble_menu()
         self.indicator.set_menu(self.menu)
+        if (AppIndicator.__name__.endswith("AyatanaAppIndicator3")
+                and desktop_is_kde(os.environ.get("XDG_CURRENT_DESKTOP"))):
+            try:
+                self.indicator = TooltipIndicator(self.indicator)
+            except (GLib.Error, TypeError, AttributeError) as exc:
+                print(f"Token Meter could not enable tray tooltips: {exc}", file=sys.stderr)
+        self._poll_scheduled()
+        GLib.timeout_add_seconds(1, self._tick_cache_timer)
+
+    def _tick_cache_timer(self):
+        if self.menu_open and not self.error and self.selected_tab == "run":
+            self._set_item_label(self.run_items["cache_timer"],
+                                 cache_countdown_label(self.snapshot.get("cache_window")))
+        return True
+
+    def _poll_scheduled(self):
         self.poll()
-        GLib.timeout_add_seconds(2, self.poll)
+        power = self.snapshot.get("power")
+        interval = 10 if isinstance(power, dict) and power.get("active") is True else 2
+        GLib.timeout_add_seconds(interval, self._poll_scheduled)
+        return False
 
     def _submenu_item(self, label):
         item = Gtk.MenuItem(label=label)
@@ -865,6 +1262,7 @@ class TokenMeterTray:
         self.menu.append(self.provider_detail_items["coverage"])
         self.menu.append(self.provider_detail_items["footer"])
         self.menu.append(self.budgets_item)
+        self.menu.append(self.goals_item)
         self.menu.append(self.actions_separator)
         for item in self.action_items.values():
             self.menu.append(item)
@@ -908,16 +1306,20 @@ class TokenMeterTray:
                 *merged["title_metrics"], "today_spend",
             ]))
             merged["today_spend_title_preference"] = True
+        merged["status_display_mode"] = normalize_status_display_mode(
+            merged.get("status_display_mode")
+        )
+        display_mode_migrated = value.get("status_display_mode") != merged["status_display_mode"]
+        if migrated or display_mode_migrated:
             persisted = dict(value)
-            persisted["title_metrics"] = merged["title_metrics"]
-            persisted["today_spend_title_preference"] = True
+            if migrated:
+                persisted["title_metrics"] = merged["title_metrics"]
+                persisted["today_spend_title_preference"] = True
+            persisted["status_display_mode"] = merged["status_display_mode"]
             try:
                 atomic_write_json(STATE_PATH, persisted)
             except OSError as exc:
                 print(f"Token Meter could not migrate tray state: {exc}", file=sys.stderr)
-        threshold = int(merged.get("quota_alert_threshold") or 80)
-        if threshold not in QUOTA_THRESHOLDS:
-            merged["quota_alert_threshold"] = 80
         return merged
 
     def save_state(self):
@@ -925,18 +1327,19 @@ class TokenMeterTray:
             "pinned_session": self.pinned_session,
             "selected_tab": self.selected_tab,
             "title_metrics": [key for key, _ in TITLE_METRICS if key in self.title_metrics],
+            "status_display_mode": self.status_display_mode,
             "today_spend_title_preference": "today_spend" in self.title_metrics,
-            "quota_alerts_enabled": self.quota_alerts_enabled,
-            "quota_alert_threshold": self.quota_alert_threshold,
-            "quota_notification_states": self.settings.get("quota_notification_states") or {},
-            "budget_notification_states": self.settings.get("budget_notification_states") or {},
-            "budget_exceeded_notification_months": (
-                self.settings.get("budget_exceeded_notification_months") or []
-            ),
-            "quota_observation_established": self.quota_observation_established,
         }
+        if not self.legacy_notification_prefs_handled:
+            # Keep unmigrated quota preferences until the server has taken them.
+            for key in ("quota_alerts_enabled", "quota_alert_threshold"):
+                if key in self.settings:
+                    payload[key] = self.settings[key]
         try:
             atomic_write_json(STATE_PATH, payload)
+            for key in LEGACY_NOTIFICATION_KEYS:
+                if key not in payload:
+                    self.settings.pop(key, None)
             self.settings.update(payload)
         except OSError as exc:
             print(f"Token Meter could not save tray state: {exc}", file=sys.stderr)
@@ -945,7 +1348,7 @@ class TokenMeterTray:
         url = STATE_URL
         if self.pinned_session:
             url += "?session=" + quote(str(self.pinned_session), safe="")
-        request = Request(url, headers={"Cache-Control": "no-cache", "Pragma": "no-cache"})
+        request = Request(url, headers=auth_headers({"Cache-Control": "no-cache", "Pragma": "no-cache"}))
         with urlopen(request, timeout=5) as response:
             if response.status != 200:
                 raise URLError(f"HTTP {response.status}")
@@ -962,47 +1365,120 @@ class TokenMeterTray:
             self.snapshot = payload
             self.provider_quotas = payload.get("provider_quotas") or []
             self.monthly_budget = parse_monthly_budget(payload.get("budget"))
+            self.goals = payload.get("goals") if isinstance(payload.get("goals"), dict) else {}
             self.error = ""
-            self._evaluate_notifications()
+            self._handle_notifications(parse_notification_feed(payload.get("notifications")))
         except (OSError, ValueError, URLError) as exc:
             self.snapshot = {}
             self.provider_quotas = []
             self.monthly_budget = None
+            self.goals = {}
             self.error = str(exc)
         self.update_tray_label()
         self.refresh_menu_content()
         return True
 
-    def _evaluate_notifications(self):
-        quota_notes = evaluate_quota_notifications(
-            self.provider_quotas,
-            self.settings,
-            established=self.quota_observation_established,
-        )
-        self.quota_observation_established = bool(
-            self.settings.get("quota_observation_established")
-        )
-        budget_notes = evaluate_budget_notifications(self.monthly_budget, self.settings)
-        changed = bool(quota_notes or budget_notes)
-        if changed:
+    @property
+    def quota_alerts_enabled(self):
+        return (self.notification_feed or {}).get("quota_alerts", True)
+
+    @property
+    def quota_alert_threshold(self):
+        return (self.notification_feed or {}).get("quota_threshold", 80)
+
+    def _handle_notifications(self, feed):
+        if feed is None:
+            return
+        self.notification_feed = feed
+        self._migrate_legacy_notification_prefs(feed)
+        if not feed["token"]:
+            return
+        for event in deliverable_notifications(feed):
+            ok, result = post_json(
+                "/notifications/claim",
+                {"id": event["id"], "consumer": NOTIFICATION_CONSUMER},
+                feed["token"],
+            )
+            if not ok:
+                break
+            if result.get("claimed") is True:
+                opener = lambda url: GLib.idle_add(self.open_dashboard_address, url)
+                desktop = getattr(self, "desktop_notifications", None)
+                if desktop:
+                    desktop.show(event["title"], event["body"], event["link"], opener)
+                else:
+                    deliver_notification(event["title"], event["body"], event["link"], opener)
+
+    def _migrate_legacy_notification_prefs(self, feed):
+        """Hand locally kept quota preferences to the server once, then drop every legacy key."""
+        if self.legacy_notification_prefs_handled:
+            return
+        local = {key: self.settings[key] for key in ("quota_alerts_enabled", "quota_alert_threshold")
+                 if key in self.settings}
+        if feed["prefs_source"] == "default" and local:
+            if not feed["token"]:
+                return
+            threshold = local.get("quota_alert_threshold")
+            ok, _ = post_json("/settings/notifications", {
+                "quota_alerts": local.get("quota_alerts_enabled", True) is not False,
+                "quota_threshold": threshold if threshold in QUOTA_THRESHOLDS else 80,
+                "migrate": True,
+            }, feed["token"])
+            if not ok:
+                return
+        self.legacy_notification_prefs_handled = True
+        if any(key in self.settings for key in LEGACY_NOTIFICATION_KEYS):
             self.save_state()
-        for title, body in quota_notes + budget_notes:
-            deliver_notification(title, body)
+
+    def _save_quota_alert_prefs(self, enabled, threshold):
+        feed = self.notification_feed
+        if feed and feed["token"]:
+            ok, _ = post_json("/settings/notifications",
+                              {"quota_alerts": enabled, "quota_threshold": threshold}, feed["token"])
+            if ok:
+                feed.update(quota_alerts=enabled, quota_threshold=threshold, prefs_source="saved")
+        self.refresh_menu_content()
 
     def update_tray_label(self):
         if self.error:
-            title = tray_status_title({}, self.title_metrics, [], None, offline=True)
-            self.indicator.set_label("TM off", "TM off")
+            state = {}
+            providers = []
+            budget = None
+            title = tray_status_title(state, self.title_metrics, providers, budget, offline=True)
+            tooltip = tray_status_tooltip(state, self.title_metrics, providers, budget, offline=True)
+            label = "TM off"
         else:
-            title = tray_status_title(
-                self.snapshot, self.title_metrics, self.provider_quotas, self.monthly_budget,
-            )
-            self.indicator.set_label(title, "⚠︎ $999.99 · 999 tok/s · 100% ctx")
-        self.indicator.set_title(title)
+            state = self.snapshot
+            providers = self.provider_quotas
+            budget = self.monthly_budget
+            title = tray_status_title(state, self.title_metrics, providers, budget)
+            tooltip = tray_status_tooltip(state, self.title_metrics, providers, budget)
+            label = title
+        self.indicator.set_label(
+            status_display_label(label, self.status_display_mode),
+            "⚠︎ $999.99 · 999 tok/s · 100% ctx",
+        )
+        self.indicator.set_title(tooltip)
 
     def open_url(self, path="", include_pinned_session=True):
         url = dashboard_url(path, self.pinned_session, include_pinned_session)
-        self.open_external_url(url)
+        self.open_dashboard_address(url)
+
+    def open_dashboard_address(self, url):
+        signed_in = signed_in_url(url)
+        if signed_in == url:
+            self.open_external_url(url)
+            return
+        try:
+            directory, page = private_launcher(signed_in)
+        except OSError as exc:
+            print(f"Token Meter could not prepare the dashboard link: {exc}", file=sys.stderr)
+            self.open_external_url(url)
+            return
+        self.open_external_url("file://" + quote(page))
+        cleanup = threading.Timer(120.0, remove_launcher, (directory,))
+        cleanup.daemon = True
+        cleanup.start()
 
     def open_external_url(self, url):
         try:
@@ -1053,19 +1529,27 @@ class TokenMeterTray:
         self.update_tray_label()
         self.refresh_menu_content()
 
-    def _on_quota_alerts_toggled(self, item):
-        self.quota_alerts_enabled = item.get_active()
+    def _on_display_mode_toggled(self, item):
+        if not item.get_active():
+            return
+        mode = getattr(item, "token_meter_status_display_mode", None)
+        if mode not in {available for available, _label in STATUS_DISPLAY_MODES}:
+            return
+        self.status_display_mode = mode
         self.save_state()
+        self.update_tray_label()
         self.refresh_menu_content()
+
+    def _on_quota_alerts_toggled(self, item):
+        if item.get_active() != self.quota_alerts_enabled:
+            self._save_quota_alert_prefs(item.get_active(), self.quota_alert_threshold)
 
     def _on_threshold_toggled(self, item):
         if not item.get_active():
             return
         threshold = getattr(item, "token_meter_threshold", None)
-        if threshold in QUOTA_THRESHOLDS:
-            self.quota_alert_threshold = threshold
-            self.save_state()
-            self.refresh_menu_content()
+        if threshold in QUOTA_THRESHOLDS and threshold != self.quota_alert_threshold:
+            self._save_quota_alert_prefs(self.quota_alerts_enabled, threshold)
 
     def _on_session_activate(self, item):
         session_id = getattr(item, "token_meter_session_id", None)
@@ -1146,6 +1630,20 @@ class TokenMeterTray:
             self._set_item_label(item, value)
             self._set_visible(item, True)
 
+    def _apply_goals_menu(self):
+        goals = self.goals or {}
+        items = [goal for goal in (goals.get("items") or [])[:3] if isinstance(goal, dict)]
+        extra = int(goals.get("additional_count") or 0)
+        empty = "Goals are loading" if goals.get("ready") is not True else "No current goals" if not items else ""
+        self._set_visible(self.goal_empty_item, bool(empty))
+        self._set_item_label(self.goal_empty_item, empty)
+        labels = [goal_menu_title(goal) for goal in items] + ([f"+{extra} more"] if extra > 0 else [])
+        for index, row in enumerate(self.goal_rows):
+            self._set_visible(row, index < len(labels))
+            if index < len(labels):
+                self._set_item_label(row, labels[index])
+        self._set_item_label(self.goal_open_item, "Open goals" if items else "Set a goal")
+
     def _apply_menu_content(self):
         for tab_id, item in self.tab_items.items():
             item.set_active(tab_id == self.selected_tab)
@@ -1154,6 +1652,8 @@ class TokenMeterTray:
             item.set_active(threshold == self.quota_alert_threshold)
         for metric_id, item in self.title_metric_items.items():
             item.set_active(metric_id in self.title_metrics)
+        for mode, item in self.display_mode_items.items():
+            item.set_active(mode == self.status_display_mode)
 
         if self.error:
             self._set_visible(self.connection_item, True)
@@ -1162,6 +1662,7 @@ class TokenMeterTray:
             self._hide_overview_section()
             self._hide_provider_detail_section()
             self._set_visible(self.budgets_item, False)
+            self._set_visible(self.goals_item, False)
             self._set_visible(self.tab_separator, False)
             self._set_visible(self.view_item, False)
             return False
@@ -1174,6 +1675,8 @@ class TokenMeterTray:
         self._hide_provider_detail_section()
         self._set_visible(self.budgets_item, True)
         self._apply_budget_menu()
+        self._set_visible(self.goals_item, True)
+        self._apply_goals_menu()
 
         if self.selected_tab == "run":
             self._apply_run_tab()
@@ -1198,6 +1701,7 @@ class TokenMeterTray:
             "output_speed": f"Output speed:  {labels['output_speed_label']}",
             "tokens": f"Tokens:  {labels['tokens_label']} · {labels['turns']} execs",
             "cache": f"Cache:  {labels['cache_label']}",
+            "cache_timer": cache_countdown_label(state.get("cache_window")),
             "last_execution": (
                 f"Last execution:  {labels['last_turn_cost']}"
                 f"{' est' if labels['estimated_cost'] else ''}"
@@ -1360,10 +1864,10 @@ class TokenMeterTray:
 
 
 def run_smoke():
-    request = Request(STATE_URL, headers={"Cache-Control": "no-cache", "Pragma": "no-cache"})
+    request = Request(STATE_URL, headers=auth_headers({"Cache-Control": "no-cache", "Pragma": "no-cache"}))
     with urlopen(request, timeout=5) as response:
         payload = json.load(response)
-    settings = dict(DEFAULT_STATE)
+    feed = parse_notification_feed(payload.get("notifications"))
     labels = snapshot_labels(payload)
     budget = parse_monthly_budget(payload.get("budget"))
     providers = payload.get("provider_quotas") or []
@@ -1379,8 +1883,12 @@ def run_smoke():
         + ",".join(label for key, label in TITLE_METRICS if key in DEFAULT_TITLE_METRICS)
     )
     print(
-        f"quota-alerts={'on' if settings['quota_alerts_enabled'] else 'off'} "
-        f"warn-at={settings['quota_alert_threshold']}%"
+        f"quota-alerts={'on' if (feed or {}).get('quota_alerts', True) else 'off'} "
+        f"warn-at={(feed or {}).get('quota_threshold', 80)}%"
+    )
+    print(
+        f"notifications=server feed={'v1' if feed else 'missing'} "
+        f"unclaimed={len(deliverable_notifications(feed))}"
     )
     for provider in providers:
         windows = ",".join(
@@ -1408,5 +1916,6 @@ if __name__ == "__main__":
     if not GTK_AVAILABLE:
         print(gtk_requirements_message(), file=sys.stderr)
         raise SystemExit(1)
+    sweep_stale_launchers()
     TokenMeterTray()
     Gtk.main()

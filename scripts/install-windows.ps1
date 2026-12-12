@@ -8,8 +8,49 @@ param(
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 
+function Test-TokenMeterServerOwned {
+    # Loopback ports are shared by every local account: the token goes only to a
+    # listener on 8722 that runs under this account's SID.
+    try {
+        $Me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $Rows = @(Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort 8722 -State Listen -ErrorAction Stop)
+        if ($Rows.Count -eq 0) { return $false }
+        foreach ($Row in $Rows) {
+            $Process = Get-CimInstance Win32_Process -Filter "ProcessId=$($Row.OwningProcess)"
+            $Owner = if ($Process) { Invoke-CimMethod -InputObject $Process -MethodName GetOwnerSid } else { $null }
+            if (-not $Owner -or $Owner.Sid -ne $Me) { return $false }
+        }
+        return $true
+    } catch {
+        return $false
+    }
+}
+
 function Fail([string]$Message) {
     throw "Token Meter installation failed: $Message"
+}
+
+# Windows PowerShell 5.1 turns a native command's stderr into a terminating
+# error under ErrorActionPreference=Stop, even when it is redirected, so native
+# probes whose stderr is discarded (git on a detached HEAD or without an
+# upstream, Python warnings) run here. Failure returns "".
+function Invoke-NativeText([string]$Command, [string[]]$Arguments) {
+    $PreviousPreference = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $Output = @(& $Command @Arguments 2>$null)
+        $ExitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $PreviousPreference
+    }
+    if ($ExitCode -ne 0) {
+        return ""
+    }
+    return (($Output | ForEach-Object { [string]$_ }) -join [Environment]::NewLine).Trim()
+}
+
+function Get-GitText([string[]]$Arguments) {
+    return Invoke-NativeText $Git.Source $Arguments
 }
 
 function Write-Utf8File([string]$Path, [string]$Value) {
@@ -155,7 +196,8 @@ function Find-CompatiblePython {
 }
 
 function Get-UsableGit {
-    $Command = Get-Command git.exe -CommandType Application -ErrorAction SilentlyContinue
+    $Command = Get-Command git.exe -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
     if (-not $Command) {
         return $null
     }
@@ -196,17 +238,17 @@ function Install-Prerequisite([string]$PackageId, [switch]$UserScope) {
 function Stop-InstalledServer([string]$RuntimeRoot) {
     $PidPath = Join-Path $RuntimeRoot "meter.pid"
     if (-not (Test-Path -LiteralPath $PidPath -PathType Leaf)) {
-        return
+        return $false
     }
     $ServerPid = 0
     if (-not [int]::TryParse((Get-Content -LiteralPath $PidPath -Raw).Trim(), [ref]$ServerPid)) {
         Remove-Item -LiteralPath $PidPath -Force
-        return
+        return $false
     }
     $Process = Get-CimInstance Win32_Process -Filter "ProcessId = $ServerPid" -ErrorAction SilentlyContinue
     if (-not $Process) {
         Remove-Item -LiteralPath $PidPath -Force
-        return
+        return $false
     }
     $ExpectedMeter = [System.IO.Path]::GetFullPath((Join-Path $RuntimeRoot "meter.py"))
     if ([string]$Process.CommandLine -notlike "*$ExpectedMeter*") {
@@ -219,6 +261,7 @@ function Stop-InstalledServer([string]$RuntimeRoot) {
         # The process may have exited between Stop-Process and Wait-Process.
     }
     Remove-Item -LiteralPath $PidPath -Force -ErrorAction SilentlyContinue
+    return $true
 }
 
 function Stop-InstalledTray([string]$RuntimeRoot) {
@@ -255,6 +298,27 @@ function Copy-Directory([string]$Source, [string]$Destination) {
     }
 }
 
+function Migrate-LegacyTraySettings([string]$RuntimeRoot, [string]$PersistentSettingsPath) {
+    if (Test-Path -LiteralPath $PersistentSettingsPath) {
+        return
+    }
+    $LegacySettingsPath = Join-Path $RuntimeRoot "tray-settings.json"
+    if (-not (Test-Path -LiteralPath $LegacySettingsPath -PathType Leaf)) {
+        return
+    }
+    $SettingsParent = Split-Path -Parent $PersistentSettingsPath
+    $TemporaryPath = "$PersistentSettingsPath.tmp-$PID"
+    try {
+        New-Item -ItemType Directory -Path $SettingsParent -Force | Out-Null
+        Copy-Item -LiteralPath $LegacySettingsPath -Destination $TemporaryPath -ErrorAction Stop
+        Move-Item -LiteralPath $TemporaryPath -Destination $PersistentSettingsPath -ErrorAction Stop
+    } catch {
+        Write-Host "Token Meter: tray panel settings were not carried over; the panel will use defaults."
+    } finally {
+        Remove-Item -LiteralPath $TemporaryPath -Force -ErrorAction SilentlyContinue
+    }
+}
+
 if ($env:OS -ne "Windows_NT") {
     Fail "the Windows installer requires Windows."
 }
@@ -271,6 +335,7 @@ if (-not $InstallRoot) {
 }
 $InstallRoot = [System.IO.Path]::GetFullPath($InstallRoot)
 $InstallParent = Split-Path -Parent $InstallRoot
+$PersistentTraySettingsPath = Join-Path $InstallParent "tray-settings.json"
 $PathRoot = [System.IO.Path]::GetPathRoot($InstallRoot).TrimEnd('\', '/')
 if (-not $InstallParent -or $InstallRoot.TrimEnd('\', '/') -eq $PathRoot -or
     (Split-Path -Leaf $InstallRoot) -ne "runtime") {
@@ -280,7 +345,8 @@ if (Test-Path -LiteralPath $InstallRoot -PathType Container) {
     $ExistingEntries = @(Get-ChildItem -LiteralPath $InstallRoot -Force)
     $RecognizedRuntime = (
         (Test-Path -LiteralPath (Join-Path $InstallRoot "meter.py") -PathType Leaf) -and
-        (Test-Path -LiteralPath (Join-Path $InstallRoot "page.html") -PathType Leaf) -and
+        ((Test-Path -LiteralPath (Join-Path $InstallRoot "dashboard\page.manifest") -PathType Leaf) -or
+         (Test-Path -LiteralPath (Join-Path $InstallRoot "page.html") -PathType Leaf)) -and
         (Test-Path -LiteralPath (Join-Path $InstallRoot "scripts\start-token-meter.ps1") -PathType Leaf)
     )
     if ($ExistingEntries.Count -gt 0 -and -not $RecognizedRuntime) {
@@ -343,12 +409,12 @@ $ManagedSourceRoot = if ($env:TOKEN_METER_SOURCE_ROOT) {
     Join-Path $InstallParent "source"
 }
 $UpdateSourceRoot = $SourceRoot
-$SourceUpstream = (& $Git.Source -C $SourceRoot rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2>$null | Out-String).Trim()
+$SourceUpstream = (Get-GitText @("-C", $SourceRoot, "rev-parse", "--abbrev-ref", "--symbolic-full-name", '@{upstream}'))
 if ($SourceUpstream -like "*/*" -and $SourceRoot -ne $ManagedSourceRoot) {
     $Slash = $SourceUpstream.IndexOf('/')
     $SourceRemote = $SourceUpstream.Substring(0, $Slash)
     $SourceBranch = $SourceUpstream.Substring($Slash + 1)
-    $SourceRemoteUrl = (& $Git.Source -C $SourceRoot remote get-url $SourceRemote 2>$null | Out-String).Trim()
+    $SourceRemoteUrl = (Get-GitText @("-C", $SourceRoot, "remote", "get-url", $SourceRemote))
     if ($SourceRemoteUrl -and $SourceBranch) {
         if (-not (Test-Path -LiteralPath $ManagedSourceRoot)) {
             & $Git.Source clone --quiet --no-local $SourceRoot $ManagedSourceRoot
@@ -359,11 +425,11 @@ if ($SourceUpstream -like "*/*" -and $SourceRoot -ne $ManagedSourceRoot) {
         if (-not (Test-Path -LiteralPath (Join-Path $ManagedSourceRoot ".git") -PathType Container)) {
             Fail "the managed update checkout is not a Git repository."
         }
-        $ManagedDirty = (& $Git.Source -C $ManagedSourceRoot status --porcelain 2>$null | Out-String).Trim()
+        $ManagedDirty = (Get-GitText @("-C", $ManagedSourceRoot, "status", "--porcelain"))
         if ($ManagedDirty) {
             Fail "the managed update checkout has local changes."
         }
-        $SourceRevision = (& $Git.Source -C $SourceRoot rev-parse HEAD 2>$null | Out-String).Trim()
+        $SourceRevision = (Get-GitText @("-C", $SourceRoot, "rev-parse", "HEAD"))
         if ($SourceRevision) {
             & $Git.Source -C $ManagedSourceRoot fetch --quiet --no-tags $SourceRoot $SourceRevision
             if ($LASTEXITCODE -ne 0) {
@@ -374,7 +440,7 @@ if ($SourceUpstream -like "*/*" -and $SourceRoot -ne $ManagedSourceRoot) {
                 Fail "the managed update checkout has diverged from the installed source."
             }
         }
-        $ManagedRemoteUrl = (& $Git.Source -C $ManagedSourceRoot remote get-url origin 2>$null | Out-String).Trim()
+        $ManagedRemoteUrl = (Get-GitText @("-C", $ManagedSourceRoot, "remote", "get-url", "origin"))
         if ($ManagedRemoteUrl -ne $SourceRemoteUrl) {
             $ManagedRemoteIsSource = $false
             try {
@@ -386,7 +452,7 @@ if ($SourceUpstream -like "*/*" -and $SourceRoot -ne $ManagedSourceRoot) {
                 Fail "the managed update checkout belongs to a different upstream."
             }
         }
-        $ManagedBranch = (& $Git.Source -C $ManagedSourceRoot rev-parse --abbrev-ref HEAD 2>$null | Out-String).Trim()
+        $ManagedBranch = (Get-GitText @("-C", $ManagedSourceRoot, "rev-parse", "--abbrev-ref", "HEAD"))
         if ($ManagedBranch) {
             & $Git.Source -C $ManagedSourceRoot config "branch.$ManagedBranch.remote" origin
             & $Git.Source -C $ManagedSourceRoot config "branch.$ManagedBranch.merge" "refs/heads/$SourceBranch"
@@ -469,10 +535,10 @@ Write-Utf8File (Join-Path $StagingRoot "PYTHON_WINDOWED_EXECUTABLE") ($PythonwEx
 $InstallMode = if ($BackendOnly) { "backend-only" } else { "full" }
 Write-Utf8File (Join-Path $StagingRoot "INSTALL_MODE") ($InstallMode + [Environment]::NewLine)
 
-$Commit = (& $Git.Source -C $SourceRoot rev-parse --short HEAD 2>$null | Out-String).Trim()
+$Commit = (Get-GitText @("-C", $SourceRoot, "rev-parse", "--short", "HEAD"))
 if ($Commit) {
     $DirtyPaths = @(
-        & $Git.Source -C $SourceRoot status --short --untracked-files=all 2>$null |
+        (Get-GitText @("-C", $SourceRoot, "status", "--short", "--untracked-files=all")) -split "\r?\n" |
             Where-Object { $_ -and $_ -notmatch '^\?\? plan\.md$' }
     )
     if ($DirtyPaths.Count -gt 0) {
@@ -491,10 +557,12 @@ if (Test-Path -LiteralPath $RunKey) {
     }
 }
 $Swapped = $false
+$StoppedServer = $false
 try {
     if (Test-Path -LiteralPath $InstallRoot) {
         Stop-InstalledTray $InstallRoot
-        Stop-InstalledServer $InstallRoot
+        $StoppedServer = Stop-InstalledServer $InstallRoot
+        Migrate-LegacyTraySettings $InstallRoot $PersistentTraySettingsPath
         Move-Item -LiteralPath $InstallRoot -Destination $BackupRoot
     }
     Move-Item -LiteralPath $StagingRoot -Destination $InstallRoot
@@ -503,11 +571,10 @@ try {
     $DeliveryBootstrapJson = ""
     Push-Location $InstallRoot
     try {
-        $DeliveryBootstrapJson = (
-            & $PythonExe -X utf8 -c `
-                'import json; from token_meter.app import bootstrap_git_delivery; print(json.dumps(bootstrap_git_delivery()))' `
-                2>$null | Out-String
-        ).Trim()
+        $DeliveryBootstrapJson = Invoke-NativeText $PythonExe @(
+            "-X", "utf8", "-c",
+            'import json; from token_meter.app import bootstrap_git_delivery; print(json.dumps(bootstrap_git_delivery()))'
+        )
     } finally {
         Pop-Location
     }
@@ -521,7 +588,10 @@ try {
     $PowerShellExe = $PowerShellCommand.Source
     $StartScript = Join-Path $InstallRoot "scripts\start-token-meter.ps1"
     $StartupCommand = "`"$PowerShellExe`" -NoLogo -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$StartScript`""
-    New-Item -Path $RunKey -Force | Out-Null
+    # Registry New-Item -Force recreates an existing key, discarding other apps' values.
+    if (-not (Test-Path -LiteralPath $RunKey)) {
+        New-Item -Path $RunKey | Out-Null
+    }
     New-ItemProperty -LiteralPath $RunKey -Name $RunName -PropertyType String -Value $StartupCommand -Force | Out-Null
 
     & $StartScript -ReadinessTimeoutSeconds $ReadinessTimeoutSeconds
@@ -530,13 +600,20 @@ try {
     if (-not $Health.ok -or -not $Health.state_ready) {
         Fail "the local server did not become ready."
     }
-    $ExpectedPage = [System.IO.Path]::GetFullPath((Join-Path $InstallRoot "page.html"))
-    $ActualPage = [System.IO.Path]::GetFullPath([string]$Health.page_path)
-    if ($ActualPage -ne $ExpectedPage) {
+    # /health never returns local paths; it answers whether its page lives under this runtime.
+    $OwnershipUri = "http://127.0.0.1:8722/health?runtime=" + [uri]::EscapeDataString($InstallRoot)
+    $Ownership = Invoke-RestMethod -Uri $OwnershipUri -TimeoutSec 5
+    if (-not $Ownership.PSObject.Properties["runtime_matches"] -or $Ownership.runtime_matches -ne $true) {
         Fail "a different Token Meter installation owns port 8722."
     }
     if (-not $BackendOnly) {
-        $null = Invoke-RestMethod -Uri "http://127.0.0.1:8722/menubar" -TimeoutSec 5
+        if (-not (Test-TokenMeterServerOwned)) {
+            Fail "port 8722 is held by a process that does not run under this account; the API token was not sent."
+        }
+        $ApiTokenPath = $env:TOKEN_METER_API_TOKEN
+        if (-not $ApiTokenPath) { $ApiTokenPath = Join-Path $HOME ".token-meter\api-token" }
+        $ApiToken = if (Test-Path -LiteralPath $ApiTokenPath -PathType Leaf) { (Get-Content -LiteralPath $ApiTokenPath -Raw).Trim() } else { "" }
+        $null = Invoke-RestMethod -Uri "http://127.0.0.1:8722/menubar" -Headers @{ Authorization = "Bearer $ApiToken" } -TimeoutSec 5
         $TrayStatusPath = Join-Path $InstallRoot "tray.status.json"
         if (-not (Test-Path -LiteralPath $TrayStatusPath -PathType Leaf)) {
             Fail "the Windows tray widget did not publish its status."
@@ -562,11 +639,23 @@ try {
 } catch {
     if ($Swapped -and (Test-Path -LiteralPath $InstallRoot)) {
         try { Stop-InstalledTray $InstallRoot } catch { }
-        try { Stop-InstalledServer $InstallRoot } catch { }
+        try { $null = Stop-InstalledServer $InstallRoot } catch { }
         Remove-Item -LiteralPath $InstallRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
     if (Test-Path -LiteralPath $BackupRoot) {
         Move-Item -LiteralPath $BackupRoot -Destination $InstallRoot
+    }
+    # A failed update must not leave the previous installation stopped: the
+    # dashboard would freeze on its last status with nothing serving it.
+    if ($StoppedServer) {
+        $PreviousStartScript = Join-Path $InstallRoot "scripts\start-token-meter.ps1"
+        if (Test-Path -LiteralPath $PreviousStartScript -PathType Leaf) {
+            try {
+                & $PreviousStartScript -ReadinessTimeoutSeconds $ReadinessTimeoutSeconds
+            } catch {
+                Write-Host "Token Meter: the previous installation could not be restarted."
+            }
+        }
     }
     if ($null -eq $PreviousRunValue) {
         Remove-ItemProperty -LiteralPath $RunKey -Name $RunName -ErrorAction SilentlyContinue
@@ -583,7 +672,7 @@ try {
 $PythonArchitecture = (& $PythonExe -c "import platform; print(platform.machine())" | Out-String).Trim()
 Write-Host ""
 Write-Host "Token Meter installation complete."
-Write-Host "Dashboard: http://127.0.0.1:8722"
+Write-Host "Dashboard: http://127.0.0.1:8722 (open it from the tray icon, or run: py `"$InstallRoot\scripts\open-dashboard`")"
 if ($BackendOnly) {
     Write-Host "Backend-only installation: notification-area companion skipped."
 } else {
